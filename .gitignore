@@ -221,3 +221,19 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+.vscode/
+
+# Local environment variants
+.env.*
+!.env.example
+
+# Frontend dependencies
+node_modules/
+
+# Local databases and generated outputs
+*.db
+*.sqlite
+*.sqlite3
+data/
+artifacts/

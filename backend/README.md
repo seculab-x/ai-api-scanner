@@ -87,3 +87,66 @@ python -m pytest -q tests/test_discovery.py
 - 같은 점검에서 정규화한 Origin·HTTP 메서드·경로가 같은 후보를 묶는다. 숫자 및 UUID 경로 세그먼트는 형식에 따라 치환한다. 쿼리와 프래그먼트는 엔드포인트의 식별에 사용하지 않는다. 각 묶음에 관찰 경로와 트래픽 ID를 보존한다.
 - 경로 형식만으로 동적 세그먼트를 추정하므로 실제로 고정된 숫자 경로를 합칠 수 있다. JSON 증거가 없는 API, 관찰하지 않은 엔드포인트 및 요청 쿼리로 구분되는 동작은 결과에 충분히 반영되지 않을 수 있다.
 - 실제 캡처 통합 테스트는 Git에서 제외된 파일이 있는 환경에서 실행된다. 파일이 없는 환경에서는 해당 테스트를 건너뛰고 합성 입력 기반 테스트를 실행한다.
+
+## Security Validation Engine (TASK-007)
+
+정제된 Discovery 결과와 운영자가 작성한 정책·증거 배열을 오프라인에서 평가한다. 정책 및 증거 파일은 UTF-8 JSON이다. CLI 입력 상한은 파일당 16 MiB다. 백엔드 디렉터리에서 실행한다.
+
+```powershell
+conda activate ai-api-scanner
+python -m app.validation artifacts/inventory.json artifacts/policies.json artifacts/evidence.json --traffic artifacts/traffic/capture.json --export
+python -m pytest -q -p no:cacheprovider --basetemp="$env:TEMP/api-scanner-test-$([guid]::NewGuid())"
+```
+
+Inventory는 `python -m app.discovery <capture.json> --json`의 출력이다. `--traffic`에는 해당 inventory를 생성한 정제 트래픽 파일을 지정한다. 원본이 주어지면 개별 트래픽의 점검·Origin·메서드·정규화 경로·수집 상태·응답 코드와 세션 ID가 제공된 경우 해당 세션을 대조한다. 원본 없이 평가할 때는 inventory에서 해당 엔드포인트에 관찰된 HTTP 상태 코드가 하나여야 하고, 증거에는 매칭 가능한 내부 주체 UUID가 있어야 한다. `--export`를 지정하는 경우 결과는 Git에서 제외된 `backend/artifacts/validation/`에 생성된다.
+
+다음은 합성 인증 정책 객체의 예다. `policies.json`은 이 구조를 가진 객체 배열이다. `endpoint`의 네 값은 해당 inventory 엔드포인트에서 복사한다.
+
+```json
+{
+  "policy_id": "00000000-0000-4000-8000-000000000001",
+  "case_id": "00000000-0000-4000-8000-000000000002",
+  "endpoint": {
+    "scan_id": "00000000-0000-4000-8000-000000000003",
+    "origin": "http://127.0.0.1:8080",
+    "method": "GET",
+    "normalized_path": "/resources/{int}"
+  },
+  "category": "MISSING_AUTHENTICATION",
+  "authentication_requirement": "REQUIRED",
+  "allowed_roles": [],
+  "ownership_requirement": "NOT_REQUIRED",
+  "expected_access": "DENY",
+  "source": "SYNTHETIC_FIXTURE"
+}
+```
+
+같은 사례의 `evidence.json`에는 다음과 같은 객체를 넣는다. `traffic_id`는 해당 엔드포인트에서 참조하는 실제 관찰 ID를 사용한다. 예시는 합성 접근 거부다. 설명은 입력 시 일괄 마스킹하며 내부 식별자는 토큰이나 쿠키가 아닌 불투명 UUID를 사용한다.
+
+```json
+{
+  "evidence_id": "00000000-0000-4000-8000-000000000004",
+  "case_id": "00000000-0000-4000-8000-000000000002",
+  "endpoint": {
+    "scan_id": "00000000-0000-4000-8000-000000000003",
+    "origin": "http://127.0.0.1:8080",
+    "method": "GET",
+    "normalized_path": "/resources/{int}"
+  },
+  "category": "MISSING_AUTHENTICATION",
+  "traffic_id": "00000000-0000-4000-8000-000000000005",
+  "subject_id": "00000000-0000-4000-8000-000000000006",
+  "authentication": "UNAUTHENTICATED",
+  "http_status": 401,
+  "observed_access": "DENY",
+  "access_proof": "ACCESS_DENIAL_VERIFIED",
+  "source": "SYNTHETIC_FIXTURE",
+  "completeness": "COMPLETE"
+}
+```
+
+- Missing Authentication은 확인된 인증 상태와 명시적 인증 요구를 비교한다. BOLA는 인증된 주체, 불투명 객체 ID, 확인된 소유 관계가 필요하다. BFLA는 인증된 주체와 확인된 역할, 명시적 역할 허용 목록이 필요하다.
+- 같은 정책 사례에는 하나의 `case_id`를 사용한다. `IDOR`와 `BOLA/IDOR` 입력은 `BOLA`로 정규화하며 동일 사례를 한 번 집계한다. 서로 다른 사례 ID가 같은 객체 평가인지 자동 추정하지 않는다.
+- 운영자가 보호 기능·데이터 접근 또는 접근 거부를 확인하고 `access_proof`를 지정해야 한다. 상태 코드는 그 관찰과의 일관성 검사에 사용한다. API에서 반환된 404를 권한 거부로 판정하려면 거부 의미를 확인한 증거가 필요하다. 상충하거나 불완전한 사례는 `INCONCLUSIVE`다. `PASS` 범위는 해당 사례에 한정되며 심각도는 미확정 상태다.
+- 실제 운영자 관찰은 `OPERATOR_OBSERVATION`으로 표시하고 합성 fixture와 한 사례에 혼합하지 않는다. 판정 근거와 누락 항목은 고정 코드로 출력한다. 정제된 inventory 경로와 불투명 ID만 결과 참조에 사용한다.
+- TASK-008은 `from app.validation import validate`로 구조화된 정책 및 증거를 평가하고 반환된 `ValidationReport`를 읽기 전용으로 조회한다. 워크플로 상태와 접점은 백엔드가 관리한다. 실제 관찰 기반 `VULNERABLE`은 Confirmed, `PASS`는 해당 사례의 Not Detected, `INCONCLUSIVE`는 Inconclusive와 연결한다. `POLICY_MISMATCH`는 허용 기대와 거부 관찰이 불일치한 별도 사례로 유지한다. 합성 판정은 검증 fixture 결과로 표시한다.

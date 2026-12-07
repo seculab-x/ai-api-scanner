@@ -65,3 +65,25 @@ python -m app.crawler http://127.0.0.1:8001/login --max-requests 100 --max-body-
 서비스 워커와 컨텍스트 WebSocket 라우팅에서의 연결을 차단한다. Chromium에는 외부에 접속하지 않고 연결을 닫는 로컬 프록시, DNS 제한, QUIC·백그라운드 네트워크 제한을 설정한다. 이 설정은 OS 송신 필터와 패킷 수준 격리를 대체하지 않는다. DNS·프록시·브라우저 우회 경로 전체를 검증하지 않았으므로, OS나 VM에서 비루프백 송신을 차단할 수 있는 통제된 환경과 승인된 로컬 서비스만 사용한다. Playwright 네트워크 디버그 로깅은 켜지 않는다.
 
 수동 예외는 터미널에서 1회 승인된다. 페이지가 보낸 일치 요청과 실제 사람의 클릭 사이의 인과관계까지 증명하지는 못한다. 점검 중지는 신규 예약을 막고 CLI가 컨텍스트를 닫는다. 이미 서버로 전달된 요청을 되돌릴 수 없다. Chromium이 프로필 종료 시 쿠키를 폐기하는 동작과 별개로 서버 자체의 세션 만료는 실습 서비스 정책을 따른다.
+
+Windows에서 TASK-005 수동 탐색 테스트 중 asyncio의 `I/O operation on closed pipe` 오류가 한 차례 보고됐다. 발생 조건과 원인은 확인되지 않았다.
+
+사용자 보고에 따르면 Ctrl+C로 종료할 때 발생했을 가능성이 있다.
+
+## API Discovery (TASK-006)
+
+저장소 루트에서 아래 명령을 실행한다. 기존 Playwright 수집 JSON을 입력으로 사용하며, 로컬 파일을 읽고 결과를 표준 출력에 표시한다.
+
+```powershell
+conda activate ai-api-scanner
+Set-Location backend
+python -m app.discovery artifacts/traffic/21c1355b-8b56-406d-a0d8-74a918374d31-a15b20b7-eb6a-4c38-8e26-442173d2143b.json
+python -m pytest -q tests/test_discovery.py
+```
+
+`--json`을 추가하면 분류 사유와 관찰 ID가 포함된 `DiscoveryResult`가 출력된다. Python에서는 `from app.discovery import discover`로 `TrafficRecord`를 전달한다.
+
+- JSON 미디어 유형의 완료된 HTTP 응답은 API 후보이며 Fetch/XHR 관찰은 별도 사유 코드로 기록한다. 정적 리소스 유형과 HTML 문서는 별도 분류하고 증거가 부족한 관찰은 미분류로 남긴다.
+- 같은 점검에서 정규화한 Origin·HTTP 메서드·경로가 같은 후보를 묶는다. 숫자 및 UUID 경로 세그먼트는 형식에 따라 치환한다. 쿼리와 프래그먼트는 엔드포인트의 식별에 사용하지 않는다. 각 묶음에 관찰 경로와 트래픽 ID를 보존한다.
+- 경로 형식만으로 동적 세그먼트를 추정하므로 실제로 고정된 숫자 경로를 합칠 수 있다. JSON 증거가 없는 API, 관찰하지 않은 엔드포인트 및 요청 쿼리로 구분되는 동작은 결과에 충분히 반영되지 않을 수 있다.
+- 실제 캡처 통합 테스트는 Git에서 제외된 파일이 있는 환경에서 실행된다. 파일이 없는 환경에서는 해당 테스트를 건너뛰고 합성 입력 기반 테스트를 실행한다.

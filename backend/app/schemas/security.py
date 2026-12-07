@@ -23,6 +23,7 @@ class Reason(StrEnum):
     UNSUPPORTED_SCHEME = "unsupported_scheme"
     NON_LOOPBACK_HOST = "non_loopback_host"
     ORIGIN_NOT_REGISTERED = "origin_not_registered"
+    REDIRECT_FOLLOW_DISABLED = "redirect_follow_disabled"
     READ_ONLY_METHOD = "read_only_method"
     MANUAL_ACTION_ALLOWED = "manual_action_allowed"
     MANUAL_ACTION_NOT_REGISTERED = "manual_action_not_registered"

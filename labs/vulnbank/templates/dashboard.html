@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>인터넷뱅킹 | VulnBank</title>
+  <link rel="stylesheet" href="/static/bank.css">
+  <script src="/static/bank.js" defer></script>
+</head>
+<body>
+  <header class="top">
+    <a class="brand" href="/">VulnBank</a><span class="lab">가상 보안 실습 환경</span>
+    <div class="session"><span id="user-name"></span><button type="button" id="logout">로그아웃</button></div>
+  </header>
+  <div class="layout">
+    <aside>
+      <nav aria-label="인터넷뱅킹 메뉴">
+        <a href="/">홈</a>
+        <a href="/profile">내 정보</a>
+        <a href="/accounts">계좌 조회</a>
+        <a href="/transactions">거래 내역</a>
+        <a href="/admin" id="admin-link" hidden>관리자</a>
+      </nav>
+    </aside>
+    <main class="workspace">
+      <h1 id="heading">인터넷뱅킹</h1>
+      <p id="error" class="error" role="alert" hidden></p>
+      <div id="content" aria-live="polite"></div>
+    </main>
+  </div>
+  <footer>VulnBank · 모든 계좌와 거래는 가상의 실습 데이터입니다.</footer>
+</body>
+</html>

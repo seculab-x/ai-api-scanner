@@ -150,3 +150,37 @@ Inventory는 `python -m app.discovery <capture.json> --json`의 출력이다. `-
 - 운영자가 보호 기능·데이터 접근 또는 접근 거부를 확인하고 `access_proof`를 지정해야 한다. 상태 코드는 그 관찰과의 일관성 검사에 사용한다. API에서 반환된 404를 권한 거부로 판정하려면 거부 의미를 확인한 증거가 필요하다. 상충하거나 불완전한 사례는 `INCONCLUSIVE`다. `PASS` 범위는 해당 사례에 한정되며 심각도는 미확정 상태다.
 - 실제 운영자 관찰은 `OPERATOR_OBSERVATION`으로 표시하고 합성 fixture와 한 사례에 혼합하지 않는다. 판정 근거와 누락 항목은 고정 코드로 출력한다. 정제된 inventory 경로와 불투명 ID만 결과 참조에 사용한다.
 - TASK-008은 `from app.validation import validate`로 구조화된 정책 및 증거를 평가하고 반환된 `ValidationReport`를 읽기 전용으로 조회한다. 워크플로 상태와 접점은 백엔드가 관리한다. 실제 관찰 기반 `VULNERABLE`은 Confirmed, `PASS`는 해당 사례의 Not Detected, `INCONCLUSIVE`는 Inconclusive와 연결한다. `POLICY_MISMATCH`는 허용 기대와 거부 관찰이 불일치한 별도 사례로 유지한다. 합성 판정은 검증 fixture 결과로 표시한다.
+
+## AI Agent (TASK-008)
+
+Agent는 정제된 트래픽 또는 Inventory에서 단일 점검의 문맥을 만들고, 기존 정책·증거·검증 결과를 읽기 전용으로 분석한다. 백엔드 디렉터리에서 실행한다.
+
+```powershell
+conda activate ai-api-scanner
+python -m pip install -r requirements.txt
+$capture = 'artifacts/traffic/21c1355b-8b56-406d-a0d8-74a918374d31-a15b20b7-eb6a-4c38-8e26-442173d2143b.json'
+python -X utf8 -m app.agent --traffic $capture --provider mock
+```
+
+`--inventory`로 DiscoveryResult JSON을 제공할 수 있다. `--policies`, `--evidence`, `--validation`에는 TASK-007 입력과 보고서를 전달한다. 둘 이상의 점검이 있는 Inventory에는 `--scan-id`가 필요하다. `--export`를 사용하면 결과가 Git에서 제외된 `artifacts/agent/`에 저장된다. Mock은 기본 공급자이며 출력된 모델 사용량은 합성 수치다.
+
+실제 모델 사용 시 현재 계정에서 Responses API의 Function Calling과 Structured Outputs를 함께 지원하는 모델 ID를 선택한다. 이 모드에서는 정제된 문맥이 OpenAI API로 전송된다. API Key는 서버 프로세스의 환경에 공급한다. PowerShell에서는 다음 방식으로 키를 화면과 명령 기록에 노출하지 않고 입력할 수 있다.
+
+```powershell
+$agentKey = Read-Host 'OpenAI API Key' -AsSecureString
+$env:OPENAI_API_KEY = [System.Net.NetworkCredential]::new('', $agentKey).Password
+$env:OPENAI_MODEL = Read-Host 'OpenAI model ID'
+python -X utf8 -m app.agent --provider openai --traffic $capture
+Remove-Item Env:OPENAI_API_KEY
+```
+
+OpenAI 공급자는 `--model` 또는 `OPENAI_MODEL`을 사용한다. SDK의 `responses.create`로 strict `text.format`과 승인된 함수 스키마를 보내며 `store=False`로 이전 출력과 도구 결과를 다시 전달한다. 요청 목적지는 `https://api.openai.com/v1`로 고정하며 환경 프록시와 리다이렉트를 사용하지 않는다. 키와 모델 설정은 명시 호출 전에 검사한다. [Function Calling](https://developers.openai.com/api/docs/guides/function-calling) · [Structured Outputs](https://developers.openai.com/api/docs/guides/structured-outputs)
+
+### 데이터와 실행 경계
+
+- `build_context()`는 Origin·경로·트래픽 참조로 관찰을 연결한다. 모델에는 일반적인 경로 조각과 구조화된 메타데이터만 보낸다. 임의 경로 세그먼트, URL 쿼리, HTTP 헤더, 세션·주체 ID, 본문 키와 값 및 자유 서술은 제외한다. 본문은 최상위 자료형만 전달한다. 정책·관찰·검증의 출처는 명시하고, 증거와 finding ID는 점검 내부 별칭으로 치환한다.
+- `analyze(context, provider, budget)`는 `list_discovered_endpoints`, `get_endpoint_context`, `get_observed_evidence`, `get_validation_findings`만 호출한다. Pydantic 스키마, 점검 ID, 엔드포인트 별칭 및 반환 바이트 제한을 검사하고 결과를 도구 호출 ID에 대응시킨다. 기존 판정은 API 가설과 다른 필드에 백엔드가 복사한다. 출력 별칭은 해당 엔드포인트의 기존 참조로만 변환한다.
+- `AnalysisResult`에는 분석·점검 ID, 공급자·모델명·시각·사용량, 엔드포인트별 기능·인증·인가 추정, 가설과 근거 코드, 기존 검증 참조, 부족한 증거와 우선순위, 개선안과 한계가 포함된다. 범용 경로 힌트가 달라지는 엔드포인트는 원 Inventory의 트래픽 ID로 연결할 수 있다. 우선순위는 검증 심각도와 독립적이다.
+- `AgentBudget.stop()`은 이후 모델·도구 작업을 막는다. 진행 중 요청은 지정한 타임아웃 또는 호출 작업 취소의 영향을 받으며, 공급자가 이미 처리한 사용량은 되돌릴 수 없다. CLI는 `--max-model-calls`, `--max-tool-calls`, `--max-loops`, `--max-context-bytes`, `--max-tool-result-bytes`, `--max-output-tokens`, `--total-token-budget`, `--model-timeout`, `--max-retries`를 지원한다. SDK 자체 재시도는 끄고 429 응답만 제한적으로 재시도한다.
+- 입력 토큰 예약은 요청 JSON 바이트에 고정 여유분을 더한 추정치다. 호출 전 예상 입력과 최대 출력을 예약하고, 공급자 usage를 받으면 실제 수치로 정산한다. usage가 없는 호출은 예약량을 유지한다. 추정치와 실제 토큰 차이로 한 번의 호출에서 전체 한도를 초과할 수 있으며, 그 경우 결과를 중단한다. 단가 두 종류를 `--input-price-per-million-usd`와 `--output-price-per-million-usd`로 모두 설정하고 모든 OpenAI 호출에 usage가 있을 때만 USD 추정액을 계산한다. 토큰 종류별 할인이나 과금 조정은 단순 추정액에 반영되지 않는다.
+- 프롬프트는 수집 데이터를 지시와 분리하지만 모델의 의미 해석은 오판할 수 있다. 도구·출력 스키마·참조 검증이 실행 범위를 제한하며 모델은 임의 서술, 새 증거 및 판정 상태를 결과에 넣을 수 없다. 검증 결과의 진위는 TASK-007 입력의 출처 확인에 의존한다.

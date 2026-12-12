@@ -1,152 +1,188 @@
-"""Run bounded model/tool turns and verify the model's output references."""
+"""Run bounded model/tool turns and record sanitized run activity."""
 
 import asyncio
 import re
 from datetime import UTC, datetime
-from uuid import UUID, uuid4
+from time import monotonic
+from time import monotonic
 
 from pydantic import ValidationError
 
-from app.schemas.agent import (
-    AnalysisDraft, AnalysisHypothesis, AnalysisResult, ContextAssessment, EndpointAnalysis, Limitation,
-)
-from app.schemas.validation import AuthenticationRequirement, EvidenceSource, OwnershipRequirement, PolicySource
+from app.schemas.agent import ActivityOutcome, ActivityReason, ActivityType, AnalysisDraft, AnalysisResult, ToolName
+from app.schemas.independent import IndependentAnalysisResult, IndependentDraft
 
+from .assessment import materialize, review_basis
 from .budget import AgentBudget
 from .context import AnalysisContext, json_data
-from .prompts import HYPOTHESES, INSTRUCTIONS
+from .independent import compare, model_metadata
+from .prompts import INDEPENDENT_INSTRUCTIONS, INSTRUCTIONS
 from .providers.base import (
-    AgentError, ModelProvider, ModelRequest, ProviderError, ProviderRateLimited, ProviderTimeout,
+    AgentError, ModelProvider, ModelRequest, ProviderError, ProviderRateLimited, ProviderTimeout, ToolCall,
     responses_payload,
 )
-from .tools import ToolGateway, tool_declarations
+from .tools import TOOL_SPECS, ToolGateway, tool_declarations
+
 
 CALL_ID = re.compile(r"[A-Za-z0-9_-]{1,128}", re.ASCII)
 
 
+async def _model_attempt(provider: ModelProvider, request: ModelRequest, budget: AgentBudget, wire_bytes: int):
+    reserved = budget.reserve_call(request, wire_bytes)
+    attempt = budget.model_calls
+    budget.record(ActivityType.MODEL_ATTEMPT, model_attempt=attempt, request_bytes=wire_bytes,
+                  estimated_input_tokens=reserved - request.max_output_tokens, reserved_tokens=reserved)
+    started = monotonic()
+    usage = None
+    reason = None
+    try:
+        async with asyncio.timeout(budget.limits.model_timeout):
+            reply = await provider.respond(request)
+        usage = reply.usage
+        return reply
+    except TimeoutError:
+        reason = ActivityReason.TIMEOUT
+        raise ProviderTimeout("model request timed out") from None
+    except asyncio.CancelledError:
+        reason = ActivityReason.CANCELLED
+        raise
+    except ProviderError as error:
+        reason = error.reason
+        usage = error.usage
+        raise
+    except Exception:
+        reason = ActivityReason.INTERNAL_ERROR
+        raise
+    finally:
+        elapsed_ms = round((monotonic() - started) * 1000)
+        try:
+            budget.settle(reserved, usage)
+        except AgentError as error:
+            reason = error.reason
+            raise
+        finally:
+            outcome = ActivityOutcome.SUCCEEDED if reason is None else ActivityOutcome.FAILED
+            if reason is ActivityReason.CANCELLED:
+                outcome = ActivityOutcome.CANCELLED
+            budget.record(ActivityType.MODEL_RESULT, model_attempt=attempt, elapsed_ms=elapsed_ms,
+                          reported_usage=usage, outcome=outcome, reason=reason)
+
+
 async def _call(provider: ModelProvider, request: ModelRequest, budget: AgentBudget):
     wire_bytes = len(json_data(responses_payload(request, provider.model_name)).encode("utf-8"))
-    for attempt in range(budget.limits.max_retries + 1):
-        reserved = budget.reserve_call(request, wire_bytes)
+    for retry in range(budget.limits.max_retries + 1):
         try:
-            async with asyncio.timeout(budget.limits.model_timeout):
-                reply = await provider.respond(request)
-        except TimeoutError:
-            budget.settle(reserved, None)
-            raise ProviderTimeout("model request timed out") from None
-        except ProviderRateLimited as error:
-            budget.settle(reserved, error.usage)
-            if attempt == budget.limits.max_retries:
+            reply = await _model_attempt(provider, request, budget, wire_bytes)
+        except ProviderRateLimited:
+            if retry == budget.limits.max_retries:
                 raise
-            await asyncio.sleep(0.25 * (attempt + 1))
-        except ProviderError as error:
-            budget.settle(reserved, error.usage)
-            raise
+            await asyncio.sleep(0.25 * (retry + 1))
         else:
-            budget.settle(reserved, reply.usage)
             budget.check_running()
             return reply
     raise AssertionError("unreachable retry state")
 
 
-def _links(aliases: tuple[str, ...], mapping: dict[str, UUID]) -> tuple[UUID, ...]:
-    if len(set(aliases)) != len(aliases) or any(alias not in mapping for alias in aliases):
-        raise AgentError("model referenced missing or out-of-scope data")
-    return tuple(mapping[alias] for alias in aliases)
+def _tool_name(call: ToolCall) -> ToolName | None:
+    return ToolName(call.name) if call.name in TOOL_SPECS else None
 
 
-def _materialize(draft: AnalysisDraft, context: AnalysisContext) -> tuple[EndpointAnalysis, ...]:
-    aliases = [item.endpoint_ref for item in draft.endpoints]
-    if len(aliases) != len(context.endpoints) or set(aliases) != context.endpoints.keys():
-        raise AgentError("model returned missing, duplicate or out-of-scope endpoints")
-
-    results = []
-    for row in draft.endpoints:
-        selected = context.endpoints[row.endpoint_ref]
-        policies = selected.details.operator_policies
-        if (row.authentication_context is ContextAssessment.POLICY_DOCUMENTED
-                and not any(policy.authentication is not AuthenticationRequirement.UNKNOWN for policy in policies)):
-            raise AgentError("model reported undocumented authentication policy")
-        if (row.authorization_context is ContextAssessment.POLICY_DOCUMENTED
-                and not any(policy.has_allowed_roles or policy.ownership is not OwnershipRequirement.UNKNOWN
-                            for policy in policies)):
-            raise AgentError("model reported undocumented authorization policy")
-        if len({item.category for item in row.hypotheses}) != len(row.hypotheses):
-            raise AgentError("model returned duplicate hypothesis categories")
-
-        hypotheses = []
-        for hypothesis in row.hypotheses:
-            text, guidance = HYPOTHESES[hypothesis.category]
-            hypotheses.append(AnalysisHypothesis(
-                category=hypothesis.category, security_hypothesis=text,
-                hypothesis_rationale=hypothesis.hypothesis_rationale,
-                related_evidence_ids=_links(hypothesis.related_evidence_refs, selected.evidence_ids),
-                existing_validation_ids=_links(hypothesis.existing_validation_refs, selected.finding_ids),
-                missing_evidence=hypothesis.missing_evidence, analysis_priority=hypothesis.analysis_priority,
-                remediation_guidance=guidance,
-            ))
-        hint = selected.details.endpoint
-        limitations = set(row.analysis_limitations) | {Limitation.OBSERVATION_ONLY}
-        if hint.path_hint != selected.reference.normalized_path:
-            limitations.add(Limitation.PATH_HINT_LOSS)
-        if any(policy.source is PolicySource.SYNTHETIC_FIXTURE for policy in policies):
-            limitations.add(Limitation.SYNTHETIC_POLICY)
-        if (any(row.source is EvidenceSource.SYNTHETIC_FIXTURE for row in selected.evidence.evidence)
-                or any(EvidenceSource.SYNTHETIC_FIXTURE in row.evidence_sources
-                       for row in selected.findings.findings)):
-            limitations.add(Limitation.SYNTHETIC_EVIDENCE)
-        results.append(EndpointAnalysis(
-            endpoint_ref=row.endpoint_ref, inventory_traffic_ids=selected.traffic_ids,
-            endpoint=selected.reference.model_copy(update={"normalized_path": hint.path_hint, "method": hint.method}),
-            api_function_summary=row.api_function_summary, authentication_context=row.authentication_context,
-            authorization_context=row.authorization_context, hypotheses=tuple(hypotheses),
-            analysis_limitations=tuple(sorted(limitations)), existing_validation=selected.findings.findings,
-            existing_validation_ids=tuple(selected.finding_ids.values()),
-        ))
-    return tuple(results)
+def _read_tool(call: ToolCall, request_number: int, used_ids: set[str], gateway: ToolGateway,
+               budget: AgentBudget) -> str:
+    fields = {"tool_request": request_number, "tool_name": _tool_name(call)}
+    try:
+        budget.use_tool()
+        if not CALL_ID.fullmatch(call.call_id):
+            raise AgentError("invalid model tool call ID", reason=ActivityReason.INVALID_TOOL_ID)
+        if call.call_id in used_ids:
+            raise AgentError("duplicate model tool call ID", reason=ActivityReason.DUPLICATE_TOOL_ID)
+        used_ids.add(call.call_id)
+        result, reused = gateway.lookup(call)
+    except AgentError as error:
+        budget.record(ActivityType.TOOL_RESULT, **fields, outcome=ActivityOutcome.FAILED, reason=error.reason)
+        raise
+    finally:
+        budget.tool_executions = gateway.executions
+    budget.record(ActivityType.TOOL_RESULT, **fields,
+                  outcome=ActivityOutcome.REUSED if reused else ActivityOutcome.SUCCEEDED)
+    return result
 
 
-async def analyze(context: AnalysisContext, provider: ModelProvider, budget: AgentBudget) -> AnalysisResult:
+async def _draft(context: AnalysisContext, provider: ModelProvider, budget: AgentBudget,
+                 independent: bool = False) -> AnalysisDraft | IndependentDraft:
     if context.size() > budget.limits.max_context_bytes:
-        raise AgentError("analysis context exceeds the configured size limit")
+        raise AgentError("analysis context exceeds the configured size limit", reason=ActivityReason.CONTEXT_LIMIT)
     items = [{
         "role": "user",
         "content": json_data({
             "scan_id": str(context.scan_id),
-            "endpoint_metadata": [endpoint.details.model_dump(mode="json") for endpoint in context.endpoints.values()],
+            "endpoint_metadata": [
+                model_metadata(endpoint) if independent else endpoint.details.model_dump(mode="json") | {
+                    "review_basis": {category: basis for category, basis in review_basis(endpoint).items() if basis},
+                }
+                for endpoint in context.endpoints.values()
+            ],
         }),
     }]
     gateway = ToolGateway(context, budget.limits.max_tool_result_bytes)
     declarations = tool_declarations()
-    used_ids = set()
+    used_ids: set[str] = set()
     while True:
         budget.begin_loop()
         reply = await _call(
-            provider, ModelRequest(INSTRUCTIONS, tuple(items), declarations, budget.limits.max_output_tokens), budget,
+            provider, ModelRequest(INDEPENDENT_INSTRUCTIONS if independent else INSTRUCTIONS, tuple(items),
+                                   declarations, budget.limits.max_output_tokens, independent), budget,
         )
         if reply.tool_calls:
-            if reply.output is not None:
-                raise AgentError("model mixed a final analysis with tool calls")
-            items.extend(reply.reasoning)
+            start = budget.tool_requests + 1
             for call in reply.tool_calls:
-                budget.use_tool()
-                if not CALL_ID.fullmatch(call.call_id) or call.call_id in used_ids:
-                    raise AgentError("invalid or duplicate model tool call ID")
-                used_ids.add(call.call_id)
-                result = gateway.execute(call)
+                budget.tool_requests += 1
+                budget.record(ActivityType.TOOL_REQUEST, tool_request=budget.tool_requests, tool_name=_tool_name(call))
+            if reply.output is not None:
+                raise AgentError("model mixed a final analysis with tool calls", reason=ActivityReason.INVALID_ANALYSIS)
+            items.extend(reply.reasoning)
+            for request_number, call in enumerate(reply.tool_calls, start):
+                result = _read_tool(call, request_number, used_ids, gateway, budget)
                 items.append({"type": "function_call", "call_id": call.call_id,
                               "name": call.name, "arguments": call.arguments})
                 items.append({"type": "function_call_output", "call_id": call.call_id, "output": result})
             continue
 
         if reply.output is None or len(reply.output.encode("utf-8")) > budget.limits.max_context_bytes:
-            raise AgentError("model returned no usable final analysis")
+            raise AgentError("model returned no usable final analysis", reason=ActivityReason.INVALID_ANALYSIS)
         try:
-            draft = AnalysisDraft.model_validate_json(reply.output)
+            return (IndependentDraft if independent else AnalysisDraft).model_validate_json(reply.output)
         except ValidationError:
-            raise AgentError("model returned an invalid analysis schema") from None
-        return AnalysisResult(
-            analysis_id=uuid4(), scan_id=context.scan_id, provider=provider.kind, model_name=provider.model_name,
-            usage=budget.report(provider.kind), created_at=datetime.now(UTC),
-            endpoints=_materialize(draft, context),
-        )
+            raise AgentError("model returned an invalid analysis schema", reason=ActivityReason.INVALID_ANALYSIS) from None
+
+
+async def analyze(context: AnalysisContext, provider: ModelProvider, budget: AgentBudget, *,
+                  independent: bool = False) -> AnalysisResult:
+    budget.scan_id = context.scan_id
+    budget.start()
+    started = monotonic()
+    comparison = None
+    try:
+        draft = await _draft(context, provider, budget, independent)
+        if isinstance(draft, IndependentDraft):
+            endpoints, comparison = compare(draft, context)
+            comparison = comparison.model_copy(update={"elapsed_ms": round((monotonic() - started) * 1000)})
+        else:
+            endpoints = materialize(draft, context)
+    except asyncio.CancelledError:
+        budget.finish(ActivityReason.CANCELLED)
+        raise
+    except AgentError as error:
+        budget.finish(error.reason)
+        raise
+    except Exception:
+        budget.finish(ActivityReason.INTERNAL_ERROR)
+        raise
+    budget.finish(ActivityReason.COMPLETED)
+    activity = budget.activity_log(provider.kind)
+    fields = dict(
+        analysis_id=activity.analysis_id, scan_id=context.scan_id, provider=provider.kind, model_name=provider.model_name,
+        usage=activity.usage, created_at=datetime.now(UTC), endpoints=endpoints, activity=activity.events,
+    )
+    if comparison is not None:
+        return IndependentAnalysisResult(**fields, comparison=comparison)
+    return AnalysisResult(**fields)

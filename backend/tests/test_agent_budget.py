@@ -1,11 +1,12 @@
 import asyncio
+import json
 from decimal import Decimal
 
 import pytest
 
 from app.agent.budget import AgentBudget, AgentLimits
 from app.agent.orchestrator import analyze
-from app.agent.providers.base import AgentError, ModelRequest, ProviderRateLimited, ProviderTimeout
+from app.agent.providers.base import AgentError, ModelReply, ModelRequest, ProviderRateLimited, ProviderTimeout, ToolCall
 from app.agent.providers.mock import MockProvider
 from app.schemas.agent import ProviderKind, TokenUsage
 
@@ -18,8 +19,15 @@ from app.schemas.agent import ProviderKind, TokenUsage
     ({"max_context_bytes": 1000}, "context size limit"),
 ])
 def test_orchestrator_limits(agent_context, config, message):
+    usage = TokenUsage(input_tokens=40, output_tokens=20, total_tokens=60)
+    call = ToolCall("fixture", "list_discovered_endpoints", json.dumps({"scan_id": str(agent_context.scan_id)}))
+    provider = MockProvider([ModelReply(tool_calls=(call,), usage=usage)])
+    budget = AgentBudget(AgentLimits(**config))
     with pytest.raises(AgentError, match=message):
-        asyncio.run(analyze(agent_context, MockProvider(), AgentBudget(AgentLimits(**config))))
+        asyncio.run(analyze(agent_context, provider, budget))
+    events = budget.activity_log(ProviderKind.MOCK).events
+    assert events[-1].event_type == "analysis_stopped"
+    assert events[-1].cumulative_usage.total_tokens == (0 if budget.model_calls == 0 else 60)
 
 
 def test_stopped_analysis_never_calls_model(agent_context):
@@ -53,6 +61,7 @@ def test_explicit_cost_estimate_only_for_complete_openai_usage():
     assert budget.report(ProviderKind.MOCK).estimated_cost_usd is None
     budget.settle(budget.reserve_call(request, 100), None)
     assert budget.report(ProviderKind.OPENAI).estimated_cost_usd is None
+    assert budget.report(ProviderKind.OPENAI).cost_unavailable_reasons == ("usage_missing",)
 
 
 def test_reported_usage_overrun_is_charged_and_rejected():

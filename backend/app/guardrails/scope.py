@@ -12,6 +12,11 @@ DEFAULT_PORTS = {"http": 80, "https": 443}
 AUTHORITY = re.compile(r"(?P<host>[A-Za-z0-9.-]+|\[[0-9A-Fa-f:.]+\])(?::(?P<port>[0-9]{1,5}))?")
 DNS_NAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\.?")
 INVALID_URL_CHAR = re.compile(r"[\x00-\x20\x7f-\x9f\\#]|\s|%(?![0-9A-Fa-f]{2})")
+PLAIN_PATH = re.compile(r"/(?:[A-Za-z0-9._~-]+/)*[A-Za-z0-9._~-]*")
+
+
+def is_plain_path(path: str) -> bool:
+    return PLAIN_PATH.fullmatch(path) is not None and not {".", ".."}.intersection(path.split("/"))
 
 
 @dataclass(frozen=True)

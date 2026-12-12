@@ -3,29 +3,39 @@
 from dataclasses import dataclass
 from typing import Protocol
 
-from app.schemas.agent import AnalysisDraft, ProviderKind, TokenUsage
+from app.schemas.agent import ActivityReason, AnalysisDraft, ProviderKind, TokenUsage
+from app.schemas.independent import IndependentDraft
 
 
 class AgentError(RuntimeError):
     """Agent failure containing a fixed, safe diagnostic."""
 
+    reason = ActivityReason.INVALID_CONFIGURATION_OR_INPUT
+
+    def __init__(self, message: str, *, reason: ActivityReason | None = None):
+        super().__init__(message)
+        if reason is not None:
+            self.reason = reason
+
 
 class ProviderError(AgentError):
+    reason = ActivityReason.PROVIDER_ERROR
+
     def __init__(self, message: str, usage: TokenUsage | None = None):
         super().__init__(message)
         self.usage = usage
 
 
 class ProviderTimeout(ProviderError):
-    pass
+    reason = ActivityReason.TIMEOUT
 
 
 class ProviderRefusal(ProviderError):
-    pass
+    reason = ActivityReason.PROVIDER_REFUSAL
 
 
 class ProviderRateLimited(ProviderError):
-    pass
+    reason = ActivityReason.RATE_LIMITED
 
 
 @dataclass(frozen=True)
@@ -41,6 +51,7 @@ class ModelRequest:
     items: tuple[dict, ...]
     tools: tuple[dict, ...]
     max_output_tokens: int
+    independent: bool = False
 
 
 @dataclass(frozen=True)
@@ -71,6 +82,6 @@ def responses_payload(request: ModelRequest, model_name: str) -> dict:
         "include": ["reasoning.encrypted_content"],
         "text": {"format": {
             "type": "json_schema", "name": "api_hypotheses", "strict": True,
-            "schema": AnalysisDraft.model_json_schema(),
+            "schema": (IndependentDraft if request.independent else AnalysisDraft).model_json_schema(),
         }},
     }

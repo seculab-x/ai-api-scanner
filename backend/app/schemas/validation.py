@@ -161,6 +161,7 @@ class ExpectedAccessPolicy(ValidationModel):
     ownership_requirement: OwnershipRequirement = OwnershipRequirement.UNKNOWN
     expected_access: AccessDecision = AccessDecision.UNKNOWN
     source: PolicySource
+    public_authentication_entrypoint: bool = Field(default=False, strict=True)
 
 
 class ObservedEvidence(ValidationModel):

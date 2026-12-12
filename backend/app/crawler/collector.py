@@ -16,7 +16,9 @@ from pydantic import JsonValue
 from app.guardrails.masking import REDACTED, mask_headers, mask_json
 from app.guardrails.scope import TargetScope
 from app.schemas.security import Decision
-from app.schemas.traffic import CollectionStatus, TrafficRecord
+from app.schemas.traffic import BodyAvailability, BodyMetadata, CollectionStatus, TrafficRecord
+
+from .body_metadata import body_shape
 
 MEDIA_TYPE = re.compile(r"[a-z0-9!#$&^_.+-]{1,64}/[a-z0-9!#$&^_.+-]{1,64}", re.ASCII)
 SAFE_JSON_KEYS = frozenset({
@@ -87,19 +89,64 @@ def _shape(value, depth=0):
     return REDACTED
 
 
-def _safe_body(raw: bytes | None, content_type: str | None, limit: int):
-    if raw is None or len(raw) > limit or not _is_json(content_type):
-        return None
+def _safe_body(raw: bytes | None, limit: int) -> tuple[JsonValue, BodyMetadata]:
+    if not raw:
+        return None, BodyMetadata(present=False, availability=BodyAvailability.EMPTY)
+    if len(raw) > limit:
+        return None, BodyMetadata(present=True, availability=BodyAvailability.SIZE_LIMIT)
     try:
-        return _shape(mask_json(json.loads(raw)))
+        decoded = json.loads(raw)
+        kind, fields = body_shape(decoded)
+        return _shape(mask_json(decoded)), BodyMetadata(
+            present=True, availability=BodyAvailability.CAPTURED, kind=kind, fields=fields,
+        )
     except (ValueError, RecursionError):
+        return None, BodyMetadata(present=True, availability=BodyAvailability.INVALID_JSON)
+
+
+def _body_omission(headers: dict[str, str], encoding: str, limit: int, *, require_length: bool) -> BodyMetadata | None:
+    declared = headers.get("content-length")
+    length = int(declared) if declared is not None else None
+    if length == 0:
+        return BodyMetadata(present=False, availability=BodyAvailability.EMPTY)
+    if not limit:
+        reason = BodyAvailability.DISABLED
+    elif encoding.lower() != "identity":
+        reason = BodyAvailability.COMPRESSED
+    elif not _is_json(headers.get("content-type")):
+        reason = BodyAvailability.UNSUPPORTED_MEDIA
+    elif require_length and length is None:
+        reason = BodyAvailability.UNKNOWN_LENGTH
+    elif length is not None and length > limit:
+        reason = BodyAvailability.SIZE_LIMIT
+    else:
         return None
+    return BodyMetadata(present=True if length is not None else None, availability=reason)
 
 
-def _can_read_body(headers: dict[str, str], encoding: str, limit: int) -> bool:
-    length = headers.get("content-length")
-    return bool(limit and encoding.lower() == "identity" and _is_json(headers.get("content-type"))
-                and length is not None and int(length) <= limit)
+def _response_omission(
+    raw_headers: dict[str, str], safe_headers: dict[str, str], method: str, status: int, limit: int,
+) -> BodyMetadata | None:
+    if method == "HEAD" or 100 <= status < 200 or status in {204, 205, 304}:
+        return BodyMetadata(present=False, availability=BodyAvailability.EMPTY)
+    raw = {name.lower(): value for name, value in raw_headers.items()}
+    transfer = raw.get("transfer-encoding")
+    if transfer is not None:
+        if "content-length" in raw:
+            reason = BodyAvailability.CONFLICTING_FRAMING
+        else:
+            reason = (BodyAvailability.CHUNKED if transfer.strip().lower() == "chunked"
+                      else BodyAvailability.UNSUPPORTED_TRANSFER)
+        return BodyMetadata(present=None, availability=reason)
+    if "content-length" in raw and "content-length" not in safe_headers:
+        return BodyMetadata(present=None, availability=BodyAvailability.INVALID_LENGTH)
+    return _body_omission(safe_headers, raw.get("content-encoding", "identity"), limit, require_length=True)
+
+
+def _checked_response_body(raw: bytes, declared_length: str, limit: int) -> tuple[JsonValue, BodyMetadata]:
+    if len(raw) <= limit and len(raw) != int(declared_length):
+        return None, BodyMetadata(present=bool(raw), availability=BodyAvailability.LENGTH_MISMATCH)
+    return _safe_body(raw, limit)
 
 
 @dataclass
@@ -114,7 +161,9 @@ class Pending:
     timeout: asyncio.TimerHandle
     upstream_headers: dict[str, str] | None = None
     upstream_body: JsonValue = None
+    upstream_metadata: BodyMetadata | None = None
     body_failed: bool = False
+    reading_response_body: bool = False
 
 
 class TrafficCollector:
@@ -133,6 +182,8 @@ class TrafficCollector:
         self.max_records = max_records
         self.timeout = timeout
         self._pending: dict[Request, Pending] = {}
+        self._idle = asyncio.Event()
+        self._idle.set()
         self._records: list[str] = []
         self._bytes = 0
         self.dropped = 0
@@ -140,6 +191,13 @@ class TrafficCollector:
     @property
     def records(self) -> tuple[TrafficRecord, ...]:
         return tuple(TrafficRecord.model_validate_json(row) for row in self._records)
+
+    @property
+    def record_count(self) -> int:
+        return len(self._records)
+
+    async def wait_idle(self) -> None:
+        await self._idle.wait()
 
     def begin(self, request: Request) -> None:
         if request in self._pending:
@@ -159,12 +217,20 @@ class TrafficCollector:
             uuid4(), datetime.now(UTC), monotonic(), page_url, url, request.method,
             request.resource_type, timer,
         )
+        self._idle.clear()
 
     def _save(self, request: Request, status: CollectionStatus, **details) -> None:
         pending = self._pending.pop(request, None)
         if pending is None:
             return
+        if not self._pending:
+            self._idle.set()
         pending.timeout.cancel()
+        if pending.reading_response_body and "response_body_metadata" not in details:
+            details["response_body_metadata"] = BodyMetadata(
+                present=True, availability=(BodyAvailability.READ_TIMED_OUT if status is CollectionStatus.TIMED_OUT
+                                            else BodyAvailability.READ_FAILED),
+            )
         record = TrafficRecord(
             traffic_id=pending.traffic_id, scan_id=self.scan_id, session_id=self.session_id,
             timestamp=pending.timestamp, page_url=pending.page_url, request_url=pending.request_url,
@@ -185,13 +251,24 @@ class TrafficCollector:
             return
         headers = response.headers
         pending.upstream_headers = _safe_headers(headers)
-        if _can_read_body(pending.upstream_headers, headers.get("content-encoding", "identity"), self.max_body_bytes):
+        pending.upstream_metadata = _response_omission(
+            headers, pending.upstream_headers, request.method, response.status, self.max_body_bytes,
+        )
+        if pending.upstream_metadata is None:
+            pending.reading_response_body = True
             try:
                 async with asyncio.timeout(self.timeout):
-                    mime = pending.upstream_headers.get("content-type")
-                    pending.upstream_body = _safe_body(await response.body(), mime, self.max_body_bytes)
-            except (Error, TimeoutError):
+                    pending.upstream_body, pending.upstream_metadata = _checked_response_body(
+                        await response.body(), pending.upstream_headers["content-length"], self.max_body_bytes,
+                    )
+            except TimeoutError:
                 pending.body_failed = True
+                pending.upstream_metadata = BodyMetadata(present=True, availability=BodyAvailability.READ_TIMED_OUT)
+            except Error:
+                pending.body_failed = True
+                pending.upstream_metadata = BodyMetadata(present=True, availability=BodyAvailability.READ_FAILED)
+            finally:
+                pending.reading_response_body = False
 
     def fail(self, request: Request, status: CollectionStatus = CollectionStatus.FAILED) -> None:
         self._save(request, status)
@@ -203,11 +280,15 @@ class TrafficCollector:
         details = {}
         try:
             async with asyncio.timeout(self.timeout):
-                request_headers = _safe_headers(await request.all_headers())
-                mime = request_headers.get("content-type")
+                raw_request_headers = await request.all_headers()
+                request_headers = _safe_headers(raw_request_headers)
                 request_body = None
-                if self.max_body_bytes and _is_json(mime):
-                    request_body = _safe_body(request.post_data_buffer, mime, self.max_body_bytes)
+                request_metadata = _body_omission(
+                    request_headers, raw_request_headers.get("content-encoding", "identity"), self.max_body_bytes,
+                    require_length=False,
+                )
+                if request_metadata is None:
+                    request_body, request_metadata = _safe_body(request.post_data_buffer, self.max_body_bytes)
                 response = await request.response()
                 if response is None:
                     self.fail(request)
@@ -218,15 +299,35 @@ class TrafficCollector:
                 details = {
                     "request_headers": request_headers,
                     "request_body": request_body,
+                    "request_body_metadata": request_metadata,
                     "response_status_code": response.status,
                     "response_headers": response_headers,
                     "response_content_type": mime,
                 }
                 details["response_body"] = pending.upstream_body
-                if pending.upstream_headers is None and _can_read_body(
-                    response_headers, raw_headers.get("content-encoding", "identity"), self.max_body_bytes,
-                ):
-                    details["response_body"] = _safe_body(await response.body(), mime, self.max_body_bytes)
+                details["response_body_metadata"] = pending.upstream_metadata
+                if pending.upstream_headers is None:
+                    details["response_body_metadata"] = _response_omission(
+                        raw_headers, response_headers, request.method, response.status, self.max_body_bytes,
+                    )
+                    if details["response_body_metadata"] is None:
+                        pending.reading_response_body = True
+                        try:
+                            details["response_body"], details["response_body_metadata"] = _checked_response_body(
+                                await response.body(), response_headers["content-length"], self.max_body_bytes,
+                            )
+                        except TimeoutError:
+                            details["response_body_metadata"] = BodyMetadata(
+                                present=True, availability=BodyAvailability.READ_TIMED_OUT,
+                            )
+                            raise
+                        except Error:
+                            details["response_body_metadata"] = BodyMetadata(
+                                present=True, availability=BodyAvailability.READ_FAILED,
+                            )
+                            raise
+                        finally:
+                            pending.reading_response_body = False
                 status = CollectionStatus.FAILED if pending.body_failed else CollectionStatus.COMPLETE
                 self._save(request, status, **details)
         except TimeoutError:

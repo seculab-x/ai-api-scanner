@@ -28,11 +28,12 @@ CAPTURE = Path(__file__).resolve().parents[1] / (
 def test_mock_tool_loop_and_structured_report(agent_context):
     report = asyncio.run(analyze(agent_context, MockProvider(), AgentBudget(AgentLimits())))
     assert report.provider == "mock"
-    assert report.usage.model_calls == 2 and report.usage.tool_calls == 1
-    assert report.usage.reported.total_tokens == 120
+    assert report.usage.model_calls == 1 and report.usage.tool_calls == 0
+    assert report.usage.reported.total_tokens == 60
     assert not report.usage.billable_usage
     assert len(report.endpoints) == 1
-    assert len(report.endpoints[0].hypotheses) == 1
+    assert report.endpoints[0].hypotheses == ()
+    assert report.activity[-1].event_type == "analysis_completed"
     assert report.endpoints[0].existing_validation == ()
 
 
@@ -70,7 +71,7 @@ def test_existing_references_map_back_without_changing_findings(agent_traffic, a
     evidence = ObservedEvidence(
         evidence_id=uuid4(), case_id=uuid4(), endpoint=EndpointReference.from_endpoint(inventory.endpoints[0]),
         category="BOLA", traffic_id=agent_traffic.traffic_id, source="SYNTHETIC_FIXTURE",
-        completeness="PARTIAL",
+        completeness="PARTIAL", resource_id=uuid4(),
     )
     validation = validate(inventory, [], [evidence])
     context = build_context(inventory, evidence=(evidence,), validation=validation)
@@ -182,5 +183,8 @@ def test_actual_capture_mock_cli_and_validation_integration(tmp_path, monkeypatc
     assert all(len(item.existing_validation) == 1 and item.existing_validation[0].status == "INCONCLUSIVE"
                and item.existing_validation[0].evidence_sources == ("OPERATOR_OBSERVATION",)
                for item in report.endpoints)
-    assert all(not item.hypotheses[0].existing_validation_ids for item in report.endpoints)
+    session = next(item for item in report.endpoints if item.endpoint.normalized_path == "/api/session")
+    assert not session.hypotheses
+    assert any(hypothesis.category == "MISSING_AUTHENTICATION" and "expected_policy" in hypothesis.missing_evidence
+               for item in report.endpoints for hypothesis in item.hypotheses)
     assert hashlib.sha256(raw).digest() == hashlib.sha256(CAPTURE.read_bytes()).digest()

@@ -1,11 +1,11 @@
 """Run an isolated browser for operator-driven local HTTP observation."""
 
 import asyncio
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, contextmanager
 from time import monotonic
 from uuid import UUID
 
-from playwright.async_api import Error, Page, Route, TimeoutError as PlaywrightTimeout, async_playwright
+from playwright.async_api import Error, Page, Request, Response, Route, TimeoutError as PlaywrightTimeout, async_playwright
 
 from app.guardrails.audit import record_decision
 from app.guardrails.budget import RequestBudget
@@ -23,6 +23,7 @@ class BrowserSession:
     def __init__(
         self, *, scan_id: UUID, scope: TargetScope, method_policy: HttpMethodPolicy,
         max_requests: int = 100, max_body_bytes: int = 4096, headless: bool = False,
+        manual_collection: bool = False,
     ):
         if not 0 <= max_requests <= 500:
             raise ValueError("max_requests is out of range")
@@ -32,10 +33,16 @@ class BrowserSession:
         self.budget = RequestBudget(max_requests)
         self.collector = TrafficCollector(scope, scan_id, max_body_bytes=max_body_bytes)
         self.headless = headless
+        self.manual_collection = manual_collection
         self._stack = AsyncExitStack()
         self._done = asyncio.Event()
         self._active = False
         self._armed: tuple[str, str, float] | None = None
+        self._crawl_page: Page | None = None
+        self._crawl_urls: frozenset[str] = frozenset()
+        self._navigation_url: str | None = None
+        self.blocked_navigations = 0
+        self.blocked_requests = 0
         self._tasks: set[asyncio.Task] = set()
         self._slots = asyncio.Semaphore(4)
         self._pages: set[Page] = set()
@@ -117,13 +124,38 @@ class BrowserSession:
         return page
 
     def arm_manual_action(self, method: str, url: str) -> bool:
-        if (not self._active or self._done.is_set()
+        if (self._crawl_page is not None or method not in {"PUT", "PATCH", "DELETE"}
+                or not self._active or self._done.is_set()
                 or not self._allowed(self.scope.check_url(url))
-                or not self._allowed(self.method_policy.check(method, mode=ExplorationMode.MANUAL, url=url))
-                or method in {"GET", "HEAD", "OPTIONS"}):
+                or not self._allowed(self.method_policy.check(method, mode=ExplorationMode.MANUAL, url=url))):
             return False
         self._armed = (method, url, monotonic() + 20)
         return True
+
+    def can_enter_crawl(self, page: Page) -> bool:
+        return self._active and not self._done.is_set() and page in self._pages and self._crawl_page is None
+
+    def enter_crawl(self, page: Page, urls: frozenset[str]) -> None:
+        if not self.can_enter_crawl(page):
+            raise RuntimeError("browser session cannot start a crawl")
+        self._armed = None
+        self._crawl_urls = urls
+        self._crawl_page = page
+
+    async def navigate_for_crawl(self, url: str) -> Response | None:
+        with self.expect_crawl_document(url):
+            return await self._crawl_page.goto(url, timeout=0, wait_until="load")
+
+    @contextmanager
+    def expect_crawl_document(self, url: str | None):
+        if (self._crawl_page is None or self._done.is_set() or self._navigation_url is not None
+                or (url is not None and url not in self._crawl_urls)):
+            raise RuntimeError("crawl navigation is unavailable")
+        self._navigation_url = url
+        try:
+            yield
+        finally:
+            self._navigation_url = None
 
     def stop(self) -> None:
         self.budget.stop()
@@ -138,6 +170,10 @@ class BrowserSession:
         return result.decision is Decision.ALLOW
 
     def _mode_for(self, method: str, url: str) -> ExplorationMode:
+        if self._crawl_page is not None:
+            return ExplorationMode.AUTOMATIC
+        if self.manual_collection and method == "POST":
+            return ExplorationMode.MANUAL_COLLECTION
         armed = self._armed
         if armed and armed[:2] == (method, url) and armed[2] > monotonic():
             self._armed = None
@@ -154,11 +190,16 @@ class BrowserSession:
         async with self._slots:
             try:
                 if not self._allowed(self.scope.check_url(request.url)):
+                    self.blocked_requests += 1
+                    if self._crawl_page is not None and request.is_navigation_request():
+                        self.blocked_navigations += 1
                     await route.abort()
                     return
                 mode = self._mode_for(request.method, request.url)
                 if (not self._allowed(self.method_policy.check(request.method, mode=mode, url=request.url))
+                        or not self._allow_navigation(request)
                         or not self._allowed(self.budget.try_reserve())):
+                    self.blocked_requests += 1
                     await route.abort()
                     return
                 self.collector.begin(request)
@@ -169,6 +210,18 @@ class BrowserSession:
             except Error:
                 self.collector.fail(request)
                 await self._abort(route)
+
+    def _allow_navigation(self, request: Request) -> bool:
+        if self._crawl_page is None or not request.is_navigation_request():
+            return True
+        if request.url == self._navigation_url:
+            try:
+                if request.frame == self._crawl_page.main_frame:
+                    return True
+            except Error:
+                pass
+        self.blocked_navigations += 1
+        return self._allowed(PolicyResult(policy_type=PolicyType.SCOPE, reason=Reason.CRAWL_NAVIGATION_BLOCKED))
 
     async def _forward(self, route: Route) -> None:
         upstream = await route.fetch(max_redirects=0, max_retries=0, timeout=10000)

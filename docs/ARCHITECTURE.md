@@ -1,8 +1,17 @@
 # 시스템 아키텍처
 
-React, Vite, Tailwind CSS 대시보드와 Python 3.12 FastAPI 백엔드를 사용한다. 백엔드는 단일 프로세스 Modular Monolith로 설계한다. Playwright가 브라우저 수집을 담당하고 HTTPX는 OpenAI 통신에 사용한다. OpenAI Responses API를 자체 Agent와 공급자 인터페이스로 연결하며 MVP 공급자는 OpenAI다. Pydantic은 API 및 도구 스키마를 검증하고, SQLite와 SQLAlchemy는 저장을, Jinja2는 보고서 생성을, SSE는 진행 이벤트 전달을 담당한다. 테스트에는 pytest를 사용한다. LangChain, LangGraph, Redis, Celery, Kubernetes는 도입하지 않는다.
+## 현재 구현된 백엔드 MVP
 
-현재 `backend/`, `frontend/`, `labs/`, `evaluation/`, `screenshots/`는 초기 디렉터리 상태다. 서버 모듈은 backend, 대시보드는 frontend, VulnBank는 labs, 평가 자료는 evaluation에 배치한다.
+Python 3.12 모듈과 CLI가 실행 진입점이다. Playwright 수집기는 승인된 로컬 브라우저 세션에서 정제된 트래픽을 만들며 Discovery는 이를 엔드포인트 인벤토리로 묶는다. 로컬 JSON은 수집·인벤토리·분석·증거 판정 사이의 교환 형식이다. Pydantic으로 입력, 도구 인자와 결과를 검증하며 pytest로 회귀 검증한다.
+
+- **Rule-based Baseline**은 정제 관찰·운영자 정책·연결 증거에서 검토 후보를 만든다.
+- **Independent AI Analysis**는 `--independent` 실행에서 동일한 정제 관찰을 사용한다. 규칙 후보는 모델 입력에서 제외한다. 공급자 인터페이스는 Mock과 OpenAI Responses API를 지원한다.
+- **Server-side Validation**은 제안의 범주·참조·관찰 근거·명시 정책 모순을 검사한다. 규칙 기준선, 독립 제안과 채택·보류·제외를 구분해 저장한다. ToolGateway는 조회만 제공한다.
+- **Human-in-the-loop**에서 점검자가 조회 동작을 승인하고, 정책과 관찰 증거를 검토해 실제 취약점 확인을 수행한다. 독립 후보 채택 여부와 기존 Evidence-based Validation 판정을 별도로 보존한다.
+
+## 목표 통합 아키텍처
+
+TASK-009의 FastAPI 통합 서비스, React·Vite·Tailwind CSS 웹 대시보드와 SSE, TASK-010의 SQLite·SQLAlchemy 결과 저장 및 Jinja2 보고서는 후속 설계다. 아래 그림, 모듈 계약과 실행 흐름은 통합 목표를 나타낸다.
 
 ```mermaid
 flowchart LR
@@ -80,9 +89,9 @@ sequenceDiagram
 
 선택한 점검에 연결된 엔드포인트는 HTTP 메서드와 정규화 경로로 식별한다. 동적 구간의 정규화가 불명확하면 원 관찰 참조를 보존한다. 정책은 엔드포인트, 역할, 허용 의미, 출처를 기록한다. finding 키는 점검·엔드포인트·검증 분류·정책 사례를 조합한다. AI 분석과 관찰 증거는 별개 레코드로 저장한다.
 
-FastAPI는 점검 생성·조회·중지, 증거 제출, 보고서 조회 API를 제공한다. 단일 점검 작업을 프로세스 내에서 관리한다. 레코드와 이벤트를 함께 기록한 뒤 SSE에서 순번을 제공하고, 재연결 시 마지막 순번 이후를 읽는다. 서버 재시작 시 활성 작업을 중단 상태로 정리하고 미완료 판정을 Inconclusive로 기록한다.
+통합 서비스는 점검 생성·조회·중지, 증거 제출, 보고서 조회 API를 제공할 예정이다. 단일 프로세스 Modular Monolith 내부에서 점검을 관리하고 SSE 순번으로 진행 상태와 재연결을 지원하는 것이 목표다. 서버 재시작 후 활성 작업 정리와 판정 이력 보존은 후속 저장소 설계에 포함한다.
 
-## AI와 판정 권한
+## AI와 판정 권한 목표
 
 Agent는 API 기능과 역할 관계를 해석하고, 가설과 정책 검토 순서, 필요한 증거 종류, 결과 해석 및 개선안을 구조화한다. 함수 호출은 엔드포인트 요약, 정책 메타데이터, 증거 상태 조회에 사용한다. Python은 실제 통신과 세션, 호출 검증, 기대 권한 확인, 정상 관찰과 제출 증거 비교, 판정 상태를 관리한다.
 

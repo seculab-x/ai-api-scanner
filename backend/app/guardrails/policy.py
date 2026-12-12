@@ -1,27 +1,26 @@
-"""HTTP method decisions with operator-only, exact manual exceptions."""
+"""HTTP method decisions for automatic, manual collection, and authorized actions."""
 
-import re
 from collections.abc import Iterable
 from enum import StrEnum
 
 from app.schemas.security import PolicyResult, PolicyType, Reason
 
-from .scope import InvalidTarget, _parse_target
+from .scope import InvalidTarget, _parse_target, is_plain_path
 
 READ_ONLY_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 STATE_CHANGING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
-ACTION_PATH = re.compile(r"/(?:[A-Za-z0-9._~-]+/)*[A-Za-z0-9._~-]*")
 
 
 class ExplorationMode(StrEnum):
     AUTOMATIC = "automatic"
     MANUAL = "manual"
+    MANUAL_COLLECTION = "manual_collection"
 
 
 def _action_endpoint(url: str):
     origin, parts = _parse_target(url)
     path = parts.path or "/"
-    if "?" in url or ACTION_PATH.fullmatch(path) is None or {".", ".."}.intersection(path.split("/")):
+    if "?" in url or not is_plain_path(path):
         raise InvalidTarget(Reason.INVALID_URL)
     return origin, path
 
@@ -42,6 +41,14 @@ class HttpMethodPolicy:
             reason = Reason.READ_ONLY_METHOD
         elif method not in STATE_CHANGING_METHODS:
             reason = Reason.UNSUPPORTED_METHOD
+        elif mode is ExplorationMode.MANUAL_COLLECTION and method == "POST":
+            # Origin membership is checked separately before the method decision.
+            try:
+                _parse_target(url)
+            except InvalidTarget as error:
+                reason = error.reason
+            else:
+                reason = Reason.MANUAL_COLLECTION_POST_ALLOWED
         elif mode is not ExplorationMode.MANUAL:
             reason = Reason.AUTOMATIC_WRITE_BLOCKED
         else:

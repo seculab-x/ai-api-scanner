@@ -6,7 +6,7 @@ from collections.abc import Iterable
 
 from app.schemas.agent import ProviderKind, TokenUsage
 
-from .base import ModelReply, ModelRequest, ProviderError, ToolCall
+from .base import ModelReply, ModelRequest, ProviderError
 
 
 class MockProvider:
@@ -26,28 +26,20 @@ class MockProvider:
             return step
         usage = TokenUsage(input_tokens=40, output_tokens=20, total_tokens=60)
         initial = json.loads(request.items[0]["content"])
-        if len(request.items) == 1:
-            return ModelReply(
-                tool_calls=(ToolCall("mock-list", "list_discovered_endpoints",
-                                     json.dumps({"scan_id": initial["scan_id"]})),),
-                usage=usage,
-            )
-
+        if request.independent:
+            return ModelReply(output=json.dumps({"endpoints": [
+                {"endpoint_ref": item["endpoint"]["endpoint_ref"],
+                 "function": item["endpoint"]["function_hint"], "proposals": []}
+                for item in initial["endpoint_metadata"]
+            ]}), usage=usage)
         return ModelReply(
             output=json.dumps({"endpoints": [
                 {
                     "endpoint_ref": item["endpoint"]["endpoint_ref"],
-                    "api_function_summary": "unknown",
+                    "api_function_summary": item["endpoint"]["function_hint"],
                     "authentication_context": "observed_metadata_only",
                     "authorization_context": "needs_review",
-                    "hypotheses": [{
-                        "category": "MISSING_AUTHENTICATION",
-                        "hypothesis_rationale": "authentication_policy_needs_review",
-                        "related_evidence_refs": [],
-                        "existing_validation_refs": [],
-                        "missing_evidence": ["confirmed_access_outcome"],
-                        "analysis_priority": "low",
-                    }],
+                    "hypotheses": [],
                     "analysis_limitations": ["observation_only", "evidence_gaps"],
                 }
                 for item in initial["endpoint_metadata"]

@@ -142,6 +142,15 @@ class BrowserSession:
         self._crawl_urls = urls
         self._crawl_page = page
 
+    def can_review_crawl(self, page: Page) -> bool:
+        return (self._crawl_page is page and page in self._pages and not self._done.is_set()
+                and self._navigation_url is None)
+
+    def extend_crawl_scope(self, page: Page, urls: frozenset[str]) -> None:
+        if not self.can_review_crawl(page):
+            raise RuntimeError("browser session cannot continue the crawl")
+        self._crawl_urls |= urls
+
     async def navigate_for_crawl(self, url: str) -> Response | None:
         with self.expect_crawl_document(url):
             return await self._crawl_page.goto(url, timeout=0, wait_until="load")

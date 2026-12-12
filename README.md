@@ -8,7 +8,11 @@ AI API Scanner supports security reviewers working in explicitly authorized loca
 
 ## Development status
 
-The backend CLI MVP supports scoped manual and authenticated browser crawling, sanitized traffic collection, API Discovery, evidence-based validation, and an OpenAI-compatible AI Agent. Independent analysis compares a Python rule-based baseline, model proposals, and server-validated review candidates. It covers Missing Authentication, BOLA/IDOR, and BFLA. The web dashboard and managed findings and reports are follow-up work.
+The backend CLI and loopback web dashboard support scoped manual and authenticated browser crawling, sanitized traffic collection, API discovery, evidence-based validation, and an OpenAI-compatible AI Agent. In the dashboard, the operator opens the browser, signs in, and starts a scan. The basic workflow completes collection, API discovery, independent analysis, and result storage automatically. The dashboard streams actual scan events over SSE and stores sanitized scan history in SQLite.
+
+Independent analysis compares a Python rule-based baseline, model proposals, and server-validated review candidates for Missing Authentication, BOLA/IDOR, and BFLA. Local API displays preserve reviewed functional path terms and support operator labels stored in the browser. External AI input uses a separate, stricter projection. Managed findings and reports remain follow-up work.
+
+See the [Windows dashboard setup](backend/README.md#웹-대시보드-task-009).
 
 ## Development environment
 
@@ -20,6 +24,7 @@ The operator-started collector allows POST requests to the approved loopback ori
 
 ## Current limits
 
-- Automatic crawling supports approved direct links and individually approved SPA actions in the main document. SPA actions require a uniquely identifiable element and an expected screen state. Shadow DOM and iframe elements are observation-only, and candidates discovered during a crawl require approval in a subsequent run.
+- Basic mode observes the current page and runs valid preapproved navigation only. It records and skips newly discovered actions that need approval. Expert mode can pause for approval on the current screen and resume within the same scan and its existing limits. SPA actions require a uniquely identifiable element and an expected screen state. Shadow DOM and iframe elements are observation-only.
+- The dashboard is a single-operator loopback service with one active scan per process. It has no multi-user sign-in or access management. The dashboard displays review candidates. The operator verifies and confirms vulnerabilities.
 - Response body extraction requires uncompressed JSON with a valid declared length within the collection cap. Unknown-length and chunked bodies are skipped. The collection cap applies to extraction and storage. Playwright's transport buffers have a separate memory boundary.
 - The Agent proposes review candidates and evidence gaps. Token and call budgets are enforced. USD spending caps and a separate stop for unavailable pricing or usage remain planned controls.

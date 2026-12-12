@@ -237,3 +237,5 @@ node_modules/
 *.sqlite3
 data/
 artifacts/
+/screenshots/*
+!/screenshots/.gitkeep

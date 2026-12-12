@@ -1,7 +1,9 @@
 """Bounded link discovery in the operator's existing browser session."""
 
 import asyncio
-from collections import deque
+from collections import Counter, deque
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from hashlib import sha256
 from urllib.parse import urlsplit
@@ -21,6 +23,14 @@ from .actions import ElementApproval, perform_element_action
 from .candidates import (
     DOM_ID, MAX_APPROVED_PATHS, DomLink, ElementLocator, clean_label, crawl_path, identify_element, read_links, read_review,
 )
+
+
+@dataclass(frozen=True)
+class CrawlProgress:
+    scheduled: int
+    completed: int
+    current_url: str | None
+    draining: bool
 
 
 class AuthenticatedCrawler:
@@ -57,9 +67,22 @@ class AuthenticatedCrawler:
         self._unapproved_action_details: list[NavigationCandidate] = []
         self._screen_states: set[tuple[str, str]] = set()
         self._state_salt = uuid4().bytes
+        self._review_pending: Callable[[CandidateReview], Awaitable[bool]] | None = None
+        self._reviewing = False
+        self._offered_paths: set[str] = set()
+        self._offered_elements: set[tuple[float, int]] = set()
+        self._crawl_urls: frozenset[str] = frozenset()
+        self._scheduled = 0
+        self._current_url = None
+        self._skipped_candidates: Counter[str] = Counter()
+        self._unsupported_candidates: dict[tuple[float, int], str] = {}
+        self._unreviewable_screens = 0
+        self._filtered_links = 0
 
     def _page_origin(self, page: Page) -> tuple[str, str]:
-        if self._task is not None or not self._session.can_enter_crawl(page):
+        available = (self._session.can_review_crawl(page) if self._reviewing else
+                     self._task is None and self._session.can_enter_crawl(page))
+        if not available:
             raise RuntimeError("browser session is not available for navigation review")
         url = page.url
         if self._session.scope.check_url(url).decision is not Decision.ALLOW:
@@ -149,7 +172,8 @@ class AuthenticatedCrawler:
             return url
         path, separator, fragment = destination.partition("#")
         if (not crawl_path(path) or (separator and not DOM_ID.fullmatch(fragment))
-                or (path != url[len(origin):] and path not in self._paths | self._approved)):
+                or (path != url[len(origin):] and path not in self._paths | self._approved
+                    and origin + path not in self._crawl_urls)):
             raise ValueError("destination must be an exact approved same-origin path")
         return origin + destination
 
@@ -179,7 +203,7 @@ class AuthenticatedCrawler:
         )
 
     def approve_candidates(self, page: Page, review_id: UUID, numbers: tuple[int, ...]) -> tuple[NavigationCandidate, ...]:
-        url, _ = self._page_origin(page)
+        url, origin = self._page_origin(page)
         review = self._review
         if review is None or review.review_id != review_id or self._review_page is not page or self._review_url != url:
             raise ValueError("the candidate review is stale")
@@ -189,7 +213,7 @@ class AuthenticatedCrawler:
         if any(not item.approval_eligible or item.path is None for item in selected):
             raise ValueError("observation-only candidates cannot be approved")
         paths = frozenset(item.path for item in selected)
-        if len(paths | self._paths) > MAX_APPROVED_PATHS:
+        if len(self._crawl_urls | {origin + path for path in paths | self._paths}) > MAX_APPROVED_PATHS:
             raise ValueError("too many approved crawl paths")
         self._approved = paths
         self._approved_numbers = tuple(item.number for item in selected)
@@ -200,7 +224,26 @@ class AuthenticatedCrawler:
             raise RuntimeError("candidate approvals require DOM revalidation")
         self._start(page)
 
-    async def start_reviewed(self, page: Page) -> None:
+    async def start_reviewed(
+        self, page: Page, *, review_pending: Callable[[CandidateReview], Awaitable[bool]] | None = None,
+        observe_current: bool = False,
+    ) -> bool:
+        expired = False
+        try:
+            await self._validate_approved_paths(page)
+            if self._element_actions and (self._review_page is not page or self._review_url != page.url):
+                raise ValueError("the approved actions belong to a different starting page")
+        except (RuntimeError, ValueError):
+            if not observe_current:
+                raise
+            self._approved = frozenset()
+            self._approved_numbers = ()
+            self._element_actions.clear()
+            expired = True
+        self._start(page, review_pending=review_pending, observe_current=observe_current)
+        return expired
+
+    async def _validate_approved_paths(self, page: Page) -> None:
         if self._approved:
             url, origin = self._page_origin(page)
             if self._review_page is not page or self._review_url != url or self._review_identity is None:
@@ -218,23 +261,25 @@ class AuthenticatedCrawler:
                 self._approved = frozenset()
                 self._approved_numbers = ()
                 raise ValueError("the approved candidates changed; discover and approve again")
-        self._start(page)
 
-    def _start(self, page: Page) -> None:
+    def _start(self, page: Page, *, review_pending=None, observe_current: bool = False) -> None:
         if self._task is not None:
             raise RuntimeError("crawl already started")
         url, origin = self._page_origin(page)
         if (self._approved or self._element_actions) and (self._review_page is not page or self._review_url != url):
             raise ValueError("the approved candidates belong to a different starting page")
         urls = frozenset(origin + path for path in self._paths | self._approved)
-        if url not in urls:
+        if url not in urls and not (observe_current and crawl_path(url[len(origin):])):
             raise ValueError("current page must have an approved crawl path")
         self._session.enter_crawl(page, urls)
+        self._crawl_urls = urls
+        self._review_pending = review_pending
+        self._scheduled = 1 + len(self._element_actions)
         self._started = datetime.now(UTC)
         listed = frozenset()
         if self._review is not None and self._review_page is page and self._review_url == url:
             listed = frozenset(item.path for item in self._review.candidates)
-        self._task = asyncio.create_task(self._run(page, url, urls, origin, listed))
+        self._task = asyncio.create_task(self._run(page, url, origin, listed))
 
     def stop(self) -> None:
         if self._task is not None and not self._task.done() and self._finished is None:
@@ -259,6 +304,18 @@ class AuthenticatedCrawler:
             unapproved_actions=tuple(self._unapproved_actions.values()),
         )
 
+    def progress(self) -> CrawlProgress:
+        return CrawlProgress(self._scheduled, sum(visit.outcome is PageOutcome.SUCCEEDED for visit in self._visits),
+                             self._current_url, self._reason is not None and self._finished is None)
+
+    def navigation_omissions(self) -> tuple[dict[str, int], dict[str, int]]:
+        unsupported = Counter(self._unsupported_candidates.values())
+        if self._unreviewable_screens:
+            unsupported["screen_not_reviewable"] = self._unreviewable_screens
+        if self._filtered_links:
+            unsupported["link_outside_supported_scope"] = self._filtered_links
+        return dict(self._skipped_candidates), dict(unsupported)
+
     def unapproved_candidates(self) -> tuple[UnapprovedCandidate, ...]:
         return tuple(self._unapproved.values())
 
@@ -270,13 +327,14 @@ class AuthenticatedCrawler:
             raise RuntimeError("crawl has not started")
         return await asyncio.shield(self._task)
 
-    async def _run(self, page: Page, seed: str, urls: frozenset[str], origin: str,
-                   listed: frozenset[str]) -> CrawlResult:
-        walk = asyncio.create_task(self._walk(page, seed, urls, origin, listed))
+    async def _run(self, page: Page, seed: str, origin: str, listed: frozenset[str]) -> CrawlResult:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._limits.total_timeout
+        walk = asyncio.create_task(self._walk(page, seed, origin, listed))
         closing = asyncio.create_task(self._session.wait_closed())
         try:
             done, _ = await asyncio.wait(
-                (walk, closing), timeout=self._limits.total_timeout, return_when=asyncio.FIRST_COMPLETED,
+                (walk, closing), timeout=max(0, deadline - loop.time()), return_when=asyncio.FIRST_COMPLETED,
             )
             if self._stop_requested:
                 self._reason = CrawlEndReason.STOPPED
@@ -293,11 +351,19 @@ class AuthenticatedCrawler:
             walk.cancel()
             closing.cancel()
             await asyncio.gather(walk, closing, return_exceptions=True)
+        drain_until = loop.time() + 1
+        if self._review_pending is not None:
+            drain_until = min(deadline, loop.time() + self._session.collector.timeout)
+            budget = self._session.budget.snapshot()
+            if self._reason is CrawlEndReason.COMPLETED and budget.used_requests >= budget.max_requests:
+                self._reason = CrawlEndReason.REQUEST_LIMIT
         try:
-            async with asyncio.timeout(1):
+            async with asyncio.timeout_at(drain_until):
                 await self._session.collector.wait_idle()
         except TimeoutError:
             self._session.collector.close()
+            if self._review_pending is not None and self._reason is CrawlEndReason.COMPLETED:
+                self._reason = CrawlEndReason.TIME_LIMIT
         self._finished = datetime.now(UTC)
         return CrawlResult(status=self.status(), traffic=self._session.collector.records,
                            unapproved_candidates=self.unapproved_candidates())
@@ -313,11 +379,63 @@ class AuthenticatedCrawler:
             first_seen_visit=len(self._visits), previously_listed=link.path in listed,
         )
 
-    async def _walk(self, page: Page, seed: str, urls: frozenset[str], origin: str,
-                    listed: frozenset[str]) -> CrawlEndReason:
+    async def _review_screen(
+        self, page: Page, origin: str,
+    ) -> tuple[tuple[DomLink, ...], tuple[tuple[int, ElementApproval], ...]]:
+        """Offer actionable candidates from the live document before leaving it."""
+        self._reviewing = True
+        try:
+            try:
+                review = await self.discover_candidates(page)
+            except (RuntimeError, ValueError):
+                self._unreviewable_screens += 1
+                return (), ()
+            stamp, identities = self._review_identity
+            choices = []
+            for item in review.candidates:
+                if item.current_page:
+                    continue
+                key = (stamp, identities[item.number][7])
+                if not item.approval_eligible and not item.action_eligible:
+                    reason = "unsupported_document_context" if item.context != "document" else "unsupported_read_action"
+                    self._unsupported_candidates[key] = reason
+                path_eligible = (item.approval_eligible and origin + item.path not in self._crawl_urls
+                                 and item.path not in self._offered_paths)
+                action_eligible = (item.action_eligible and key not in self._offered_elements
+                                   and not item.approval_eligible)
+                if path_eligible:
+                    self._offered_paths.add(item.path)
+                if action_eligible:
+                    self._offered_elements.add(key)
+                if path_eligible or action_eligible:
+                    choices.append(item.model_copy(update={"approval_eligible": path_eligible,
+                                                           "action_eligible": action_eligible}))
+            if not choices:
+                return (), ()
+            granted = await self._review_pending(review.model_copy(update={"candidates": tuple(choices)}))
+            for item in choices:
+                if item.approval_eligible and (not granted or item.path not in self._approved):
+                    self._skipped_candidates["path_approval_required"] += 1
+                if item.action_eligible and (not granted or item.number not in self._element_actions):
+                    self._skipped_candidates["action_approval_required"] += 1
+            if not granted:
+                return (), ()
+            await self._validate_approved_paths(page)
+            new_urls = frozenset(origin + path for path in self._approved)
+            self._session.extend_crawl_scope(page, new_urls)
+            self._crawl_urls |= new_urls
+            links = tuple(DomLink(item.path, item.label) for item in choices
+                          if item.approval_eligible and item.path in self._approved)
+            return links, tuple(self._element_actions.items())
+        finally:
+            self._reviewing = False
+
+    async def _walk(self, page: Page, seed: str, origin: str, listed: frozenset[str]) -> CrawlEndReason:
         queue = deque([(seed, 0)])
         seen = {seed}
         beyond_depth = set()
+        initial_actions = tuple(self._element_actions.items())
+        self._offered_elements.update((approval.document_id, approval.row[7]) for _, approval in initial_actions)
         while queue:
             budget = self._session.budget.snapshot()
             if page.is_closed() or budget.stopped:
@@ -327,22 +445,46 @@ class AuthenticatedCrawler:
             if len(self._visits) >= self._limits.max_pages:
                 return CrawlEndReason.PAGE_LIMIT
             url, depth = queue.popleft()
+            self._current_url = url
             links = await self._visit(page, url, depth, origin)
             batches = [(depth, links)]
-            if depth == 0 and self._element_actions and self._visits[-1].outcome is PageOutcome.SUCCEEDED:
+            if self._visits[-1].outcome is PageOutcome.SUCCEEDED:
                 current_depth = depth
-                for number, approval in self._element_actions.items():
+                actions = deque(initial_actions if depth == 0 else ())
+                while True:
+                    if (self._review_pending is not None and current_depth < self._limits.max_depth
+                            and len(self._visits) < self._limits.max_pages
+                            and self._visits[-1].outcome is PageOutcome.SUCCEEDED):
+                        budget = self._session.budget.snapshot()
+                        if budget.stopped:
+                            return CrawlEndReason.BROWSER_CLOSED
+                        if budget.used_requests >= budget.max_requests:
+                            return CrawlEndReason.REQUEST_LIMIT
+                        approved_links, approved_actions = await self._review_screen(page, origin)
+                        budget = self._session.budget.snapshot()
+                        if budget.used_requests >= budget.max_requests:
+                            return CrawlEndReason.REQUEST_LIMIT
+                        observed_paths = {link.path for _, batch in batches for link in batch if link is not None}
+                        extra_links = tuple(link for link in approved_links if link.path not in observed_paths)
+                        if extra_links:
+                            batches.append((current_depth, extra_links))
+                        actions.extendleft(reversed(approved_actions))
+                        self._scheduled += len(approved_actions)
+                    if not actions:
+                        break
+                    number, approval = actions.popleft()
                     action_depth = current_depth + 1
-                    budget = self._session.budget.snapshot()
                     if action_depth > self._limits.max_depth:
                         return CrawlEndReason.DEPTH_LIMIT
                     if len(self._visits) >= self._limits.max_pages:
                         return CrawlEndReason.PAGE_LIMIT
+                    budget = self._session.budget.snapshot()
                     if budget.stopped:
                         return CrawlEndReason.BROWSER_CLOSED
                     if budget.used_requests >= budget.max_requests:
                         return CrawlEndReason.REQUEST_LIMIT
                     action_links = await self._visit_action(page, number, approval, action_depth)
+                    self._current_url = page.url
                     batches.append((action_depth, action_links))
                     action = self._actions[-1]
                     if action.outcome is PageOutcome.SUCCEEDED:
@@ -352,7 +494,7 @@ class AuthenticatedCrawler:
                     if action.failure in {ActionFailure.AUTHENTICATION_REQUIRED, ActionFailure.UNEXPECTED_NAVIGATION}:
                         return CrawlEndReason.FAILED
             for source_depth, batch in batches:
-                self._enqueue(batch, origin, urls, listed, seen, beyond_depth, source_depth, queue)
+                self._enqueue(batch, origin, self._crawl_urls, listed, seen, beyond_depth, source_depth, queue)
         if page.is_closed():
             return CrawlEndReason.BROWSER_CLOSED
         budget = self._session.budget.snapshot()
@@ -365,19 +507,21 @@ class AuthenticatedCrawler:
             self._links += 1
             if link is None:
                 self._excluded += 1
+                self._filtered_links += 1
                 continue
             target = origin + link.path
-            if target not in urls:
+            if target in seen or target in beyond_depth:
+                self._duplicates += 1
+            elif target not in urls:
                 self._excluded += 1
                 self._record_unapproved(link, listed)
-            elif target in seen or target in beyond_depth:
-                self._duplicates += 1
             elif depth >= self._limits.max_depth:
                 beyond_depth.add(target)
                 self._depth_limited += 1
             else:
                 seen.add(target)
                 queue.append((target, depth + 1))
+                self._scheduled += 1
 
     def _state_id(self, url: str, marker: str) -> str:
         return sha256(self._state_salt + f"{url}\x00{marker}".encode()).hexdigest()[:24]

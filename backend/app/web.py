@@ -8,16 +8,19 @@ from pathlib import Path
 from typing import Literal
 from uuid import UUID
 
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import FastAPI, HTTPException, Path as ApiPath, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.agent.providers.base import AgentError
 from app.schemas.agent import ProviderKind
 from app.schemas.crawl import CrawlLimits, ScreenCondition
+from app.schemas.validation import Category
 
+from .web_findings import FindingUpdate, review_history, review_rows, save_review
+from .web_report import render_pdf, render_report
 from .web_scan import DashboardBrowser, ScanRun, TERMINAL, checked_target
 from .web_store import ScanStore
 from .web_views import visible_candidate
@@ -74,6 +77,7 @@ def create_app(path: Path = BACKEND / "data/dashboard.sqlite3", *, browser_facto
     active = None
     csrf = secrets.token_urlsafe(32)
     lock = asyncio.Lock()
+    pdf_lock = asyncio.Lock()
 
     @asynccontextmanager
     async def lifespan(_app):
@@ -117,8 +121,8 @@ def create_app(path: Path = BACKEND / "data/dashboard.sqlite3", *, browser_facto
         response = await call_next(request)
         response.headers["Cache-Control"] = "no-store"
         response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["Content-Security-Policy"] = ("default-src 'self'; object-src 'none'; "
-                                                       "frame-ancestors 'none'; base-uri 'none'")
+        response.headers.setdefault("Content-Security-Policy", "default-src 'self'; object-src 'none'; "
+                                    "frame-ancestors 'none'; base-uri 'none'")
         return response
 
     @app.exception_handler(RequestValidationError)
@@ -174,6 +178,44 @@ def create_app(path: Path = BACKEND / "data/dashboard.sqlite3", *, browser_facto
     @app.get("/api/scans/{scan_id}/result")
     async def result(scan_id: UUID):
         return scan_row(scan_id, result=True)
+
+    def completed_scan(scan_id: UUID) -> dict:
+        row = scan_row(scan_id, result=True)
+        if row["status"] != "completed" or row["result"] is None:
+            raise HTTPException(409, "scan_result_unavailable")
+        return row
+
+    @app.get("/api/scans/{scan_id}/findings")
+    async def findings(scan_id: UUID):
+        return review_rows(store.engine, completed_scan(scan_id))
+
+    @app.post("/api/scans/{scan_id}/findings/{endpoint_ref}/{category}")
+    async def update_finding(scan_id: UUID, category: Category, data: FindingUpdate,
+                             endpoint_ref: str = ApiPath(pattern=r"^ep[1-9][0-9]{0,7}$")):
+        return save_review(store.engine, completed_scan(scan_id), endpoint_ref, category, data)
+
+    @app.get("/api/scans/{scan_id}/findings/{endpoint_ref}/{category}/history")
+    async def finding_history(scan_id: UUID, category: Category,
+                              endpoint_ref: str = ApiPath(pattern=r"^ep[1-9][0-9]{0,7}$")):
+        return review_history(store.engine, completed_scan(scan_id), endpoint_ref, category)
+
+    @app.get("/api/scans/{scan_id}/report")
+    async def report(scan_id: UUID, format: Literal["html", "pdf"] = "html", download: bool = False):
+        scan = completed_scan(scan_id)
+        html = render_report(scan, review_rows(store.engine, scan))
+        headers = {"Content-Disposition": f'{"attachment" if download else "inline"}; filename="scan-{scan_id}.{format}"',
+                   "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; "
+                                              "form-action 'none'; frame-ancestors 'none'"}
+        if format == "html":
+            return HTMLResponse(html, headers=headers)
+        if pdf_lock.locked():
+            raise HTTPException(429, "report_busy")
+        async with pdf_lock:
+            try:
+                pdf = await render_pdf(html)
+            except Exception:
+                raise HTTPException(503, "pdf_unavailable") from None
+        return Response(pdf, media_type="application/pdf", headers=headers)
 
     @app.post("/api/scans/{scan_id}/browser", status_code=202)
     async def browser(scan_id: UUID):

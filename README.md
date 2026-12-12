@@ -10,7 +10,7 @@ AI API Scanner supports security reviewers working in explicitly authorized loca
 
 The backend CLI and loopback web dashboard support scoped manual and authenticated browser crawling, sanitized traffic collection, API discovery, evidence-based validation, and an OpenAI-compatible AI Agent. In the dashboard, the operator opens the browser, signs in, and starts a scan. The basic workflow completes collection, API discovery, independent analysis, and result storage automatically. The dashboard streams actual scan events over SSE and stores sanitized scan history in SQLite.
 
-Independent analysis compares a Python rule-based baseline, model proposals, and server-validated review candidates for Missing Authentication, BOLA/IDOR, and BFLA. Local API displays preserve reviewed functional path terms and support operator labels stored in the browser. External AI input uses a separate, stricter projection. Managed findings and reports remain follow-up work.
+Independent analysis compares a Python rule-based baseline, model proposals, and server-validated review candidates for Missing Authentication, BOLA/IDOR, and BFLA. Local API displays preserve reviewed functional path terms and support operator labels stored in the browser. External AI input uses a separate, stricter projection. The dashboard stores operator decisions and revision history separately from AI analysis. Reports count only operator-confirmed findings in severity totals and are available as HTML and PDF.
 
 See the [Windows dashboard setup](backend/README.md#웹-대시보드-task-009).
 
@@ -28,3 +28,4 @@ The operator-started collector allows POST requests to the approved loopback ori
 - The dashboard is a single-operator loopback service with one active scan per process. It has no multi-user sign-in or access management. The dashboard displays review candidates. The operator verifies and confirms vulnerabilities.
 - Response body extraction requires uncompressed JSON with a valid declared length within the collection cap. Unknown-length and chunked bodies are skipped. The collection cap applies to extraction and storage. Playwright's transport buffers have a separate memory boundary.
 - The Agent proposes review candidates and evidence gaps. Token and call budgets are enforced. USD spending caps and a separate stop for unavailable pricing or usage remain planned controls.
+- Reviewer notes and evidence are sanitized before storage. Keep real credentials and personal information out of reviewer input because unlabeled data and unknown formats may escape detection. Older database files and previously exported reports may still contain values saved before sanitization. See the [security design](docs/SECURITY.md).

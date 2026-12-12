@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>API 보안점검 보고서</title>
+<style>
+@page { size: A4; margin: 15mm 14mm 17mm; }
+* { box-sizing: border-box; }
+body { margin: 0 auto; max-width: 900px; padding: 28px; color: #19283b; font: 11pt/1.55 "Malgun Gothic", "맑은 고딕", "Noto Sans CJK KR", sans-serif; }
+.cover { background: #122640; color: #f7fbff; padding: 38px; border-top: 8px solid #548bda; margin-bottom: 32px; }
+.cover h1 { font-size: 31pt; margin: 14px 0; }
+.cover p { overflow-wrap: anywhere; }
+h2, h3 { break-after: avoid; line-height: 1.3; }
+h2 { font-size: 17pt; margin-top: 26px; border-bottom: 1px solid #a6b8d0; padding-bottom: 4px; }
+h3 { font-size: 13pt; }
+table { border-collapse: collapse; width: 100%; margin: 12px 0; }
+th, td { padding: 7px 8px; border: 1px solid #ccd7e4; text-align: left; vertical-align: top; overflow-wrap: anywhere; }
+th { background: #eaf1fa; }
+thead { display: table-header-group; }
+tr { break-inside: avoid; }
+code { overflow-wrap: anywhere; font-size: 9pt; }
+dd { margin: 0 0 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
+dt { font-weight: bold; break-after: avoid; }
+.finding { border-left: 3px solid #93b5e6; padding-left: 11px; margin: 13px 0; break-inside: avoid; }
+.note { background: #eef4fd; padding: 10px 12px; }
+@media print { body { max-width: none; padding: 0; } .cover { min-height: 220mm; break-after: page; margin: 0; } }
+</style>
+</head>
+<body>
+<header class="cover">
+  <p>API SCANNER / LOCAL SECURITY REVIEW</p>
+  <h1>API 보안점검 보고서</h1>
+  <p>점검 ID <code>{{ scan.id }}</code></p>
+  <p>대상 {{ scan.target }}</p><p>점검 일시 {{ scan.created }} (UTC)</p>
+</header>
+<main>
+<section><h2>점검 개요</h2><p>승인된 로컬 환경에서 관찰한 HTTP 트래픽을 바탕으로 인증 및 인가 경계를 검토했습니다. 점검 상태는 {{ '부분 완료' if scan.partial else '완료' }}입니다.</p></section>
+<section><h2>점검 대상 및 범위</h2><p>{{ scan.target }} · Missing Authentication, BOLA / IDOR, BFLA</p></section>
+<section><h2>점검 방법론</h2><p>수집한 관찰에서 API를 식별하고 규칙 기준선과 독립 분석을 비교했습니다. 점검자가 별도로 입력한 정책·증거·의견을 최종 판정으로 기록합니다.</p></section>
+<section><h2>점검 결과 요약</h2><p>HTTP 트래픽 {{ scan.traffic_count }}건 · 발견 API {{ inventory|length }}개 · 검토 후보 {{ findings|length }}건</p>
+<p>AI 제안 {{ scan.proposal_count|default(0) }}건 · 서버 채택 {{ scan.accepted_count|default(0) }}건 · 서버 보류 {{ scan.held_count|default(0) }}건 · 서버 제외 {{ scan.excluded_count|default(0) }}건</p>
+<p>{% for verdict, label in labels.items() %}{{ label }} {{ decisions[verdict] }}건{% if not loop.last %} · {% endif %}{% endfor %}</p></section>
+<section><h2>위험도별 확정 취약점</h2><table><thead><tr>{% for severity in severities %}<th>{{ severity }}</th>{% endfor %}</tr></thead><tbody><tr>{% for severity in severities %}<td>{{ confirmed[severity] }}</td>{% endfor %}</tr></tbody></table>
+<p class="note">점검자가 취약으로 판정한 항목만 집계합니다. 확정 건수가 0이어도 전체 대상의 안전성이 입증되지는 않습니다.</p></section>
+<section><h2>API 인벤토리</h2><table><thead><tr><th>Endpoint</th><th>메서드 및 관찰 경로</th><th>응답 상태</th><th>관찰 수</th></tr></thead><tbody>
+{% for item in inventory %}<tr><td>{{ item.endpoint_ref }}</td><td>{{ item.method }} <code>{{ item.normalized_path }}</code></td><td>{{ item.status_codes|join(', ') }}</td><td>{{ item.observation_count }}</td></tr>{% endfor %}
+</tbody></table>{% if not inventory %}<p>발견된 API가 없습니다.</p>{% endif %}</section>
+<section><h2>취약점 상세 및 검토 후보</h2>
+{% for item in findings %}<article class="finding"><h3>{{ categories[item.category] }} · {{ item.endpoint_ref }}</h3>
+<p>{{ item.method }} <code>{{ item.path }}</code> · 점검자 판정 {{ labels[item.review.verdict] }}{% if item.review.severity %} · 위험도 {{ item.review.severity }}{% endif %}</p>
+{% if item.baseline %}<p>규칙 기반 후보 · {% for rule in item.baseline %}{{ rule.basis|join(', ') }}{% endfor %}</p>{% endif %}
+{% for model in item.proposals %}<p>AI 검토 후보 · 서버 {{ sources.get(model.outcome, model.outcome) }} · AI 검토 우선순위 {{ model.proposal.priority }} · {{ model.risk_summary }}</p>{% endfor %}
+</article>{% else %}<p>저장된 검토 후보가 없습니다.</p>{% endfor %}</section>
+<section><h2>점검자 검증 근거</h2>
+{% for item in findings if item.review.revision %}<article class="finding"><h3>{{ item.endpoint_ref }} · {{ categories[item.category] }}</h3>
+<dl><dt>기대 정책</dt><dd>{{ item.review.policy or '기록 없음' }}</dd><dt>검증 근거</dt><dd>{{ item.review.evidence or '기록 없음' }}</dd>
+<dt>의견</dt><dd>{{ item.review.notes or '기록 없음' }}</dd><dt>관찰 참조</dt>
+<dd>{% for obs in item.observations if obs.number in item.review.observations %}관찰 {{ obs.number }} · HTTP {{ obs.status or '미상' }} · <code>{{ obs.traffic_id }}</code><br>{% else %}기록 없음{% endfor %}</dd>
+<dt>최종 수정</dt><dd>{{ item.review.updated_at }}</dd></dl></article>{% else %}<p>등록된 검증 기록이 없습니다.</p>{% endfor %}</section>
+<section><h2>보안 개선 방안</h2>{% for item in findings %}<p>{{ item.endpoint_ref }} · {{ categories[item.category] }} · {{ guidance[item.category] }}</p>{% for model in item.proposals %}<p>AI 제안 · {{ model.defensive_direction }}</p>{% endfor %}{% endfor %}
+<p>점검자가 확인한 접근 정책과 관찰 근거를 기준으로 개선 우선순위를 결정합니다.</p></section>
+<section><h2>AI 분석 및 토큰 사용량</h2><p>공급자 {{ provider }} · 입력 {{ usage.input_tokens|default('기록 없음') }} · 출력 {{ usage.output_tokens|default('기록 없음') }} · 합계 {{ usage.total_tokens|default('기록 없음') }}</p>
+{% if provider == 'Mock' %}<p>Mock 공급자의 분석 기록이며 실모델 평가용 데이터로 사용하지 않습니다.</p>{% endif %}</section>
+<section><h2>점검 한계 및 미검토 사항</h2><p>승인된 로컬 범위와 수집된 관찰에 한정됩니다. 일부 경로와 값은 마스킹되어 있으며 지원하지 않는 전송 방식의 본문은 생략됩니다. 미검토 {{ decisions.unreviewed }}건 · 판단 보류 {{ decisions.deferred }}건.</p></section>
+</main>
+</body>
+</html>

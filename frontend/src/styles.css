@@ -95,6 +95,12 @@ td, code, pre { overflow-wrap: anywhere; }
 .endpoint-label { display: grid; gap: 4px; color: var(--muted); font-size: .76rem; flex-shrink: 0; }
 .status-codes { font-size: .75rem; color: var(--muted); margin: 8px 0; }
 .status-codes code { display: block; margin-top: 5px; white-space: normal; }
+.form-content textarea { width: 100%; min-height: 66px; resize: vertical; padding: 8px; border-radius: 6px; border: 1px solid var(--border); color: #e7f0fe; background: #101827; font: inherit; }
+.form-content fieldset { min-width: 0; border: 1px solid var(--border); border-radius: 6px; padding: 10px; }
+.finding-ai p, .form-content > p, .form-content h3 { margin: 0; }
+.finding-revisions { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+.finding-revisions dd { overflow-wrap: anywhere; white-space: pre-wrap; }
+.report-links a { padding: .5rem .7rem; border: 1px solid var(--border); border-radius: 6px; color: #e7f0fe; text-decoration: none; }
 dl { display: grid; gap: 4px 12px; grid-template-columns: max-content minmax(0,1fr); }
 .run-values { display: block; }
 dd { margin: 0; }

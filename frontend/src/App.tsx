@@ -7,11 +7,13 @@ import { get, post, type Activity, type Inventory, type Observation, type Result
 import { ScanProgress, ProgressMeter, completionReasons, connectionLabels, eventNames, navigationReasons, scanStatus, terminal } from './ScanProgress';
 import { endpointLabelChoices, loadEndpointLabels, readableStatus, readableStatuses, type EndpointLabels } from './dashboardLabels';
 import { useScanFeed } from './useScanFeed';
+import { Findings, Reports } from './Findings';
 
 const pages = [
   ['Dashboard', '대시보드', LayoutDashboard], ['New Scan', '새 점검', Plus],
   ['API Inventory', 'API 인벤토리', Database], ['AI Analysis', 'AI 분석', Fingerprint],
   ['Activity', '활동 기록', ActivityIcon], ['Scan History', '점검 이력', History],
+  ['Findings', '점검 결과 관리', ShieldCheck], ['Reports', '보고서', Workflow],
 ] as const;
 type Page = typeof pages[number][0];
 const categories = ['MISSING_AUTHENTICATION', 'BOLA', 'BFLA'];
@@ -401,6 +403,8 @@ export function App() {
       </>}
       {page === 'API Inventory' && <InventoryView key={selected} rows={result?.inventory ?? []} labels={labels} onLabel={updateEndpointLabel} />}
       {page === 'AI Analysis' && <AnalysisView key={selected} result={result} labels={labels} />}
+      {page === 'Findings' && <Findings key={selected} scan={current} />}
+      {page === 'Reports' && <Reports scan={current} />}
       {page === 'Activity' && <section className="panel"><div className="panel-title"><div><h2>점검 이벤트</h2>
         <p>{current?.target ?? '선택된 점검 없음'}</p></div><Badge>{activity.length}건</Badge></div>
         {activity.length ? <ActivityList items={activity} /> : <Empty title="아직 기록된 활동이 없습니다" />}</section>}

@@ -14,19 +14,19 @@ CREDENTIAL_NAMES = frozenset({
 SEPARATORS = re.compile(r"[\s_.-]+")
 
 
-def _sensitive(name: str) -> bool:
+def is_sensitive_key(name: str) -> bool:
     key = SEPARATORS.sub("", name.casefold())
     return key in HEADER_NAMES or key in CREDENTIAL_NAMES
 
 
 def mask_headers(headers: Mapping[str, str]) -> dict[str, str]:
-    return {name: REDACTED if _sensitive(name) else value for name, value in headers.items()}
+    return {name: REDACTED if is_sensitive_key(name) else value for name, value in headers.items()}
 
 
 def mask_json(value: Any) -> Any:
     if isinstance(value, dict):
         return {
-            name: REDACTED if _sensitive(name) else mask_json(item)
+            name: REDACTED if is_sensitive_key(name) else mask_json(item)
             for name, item in value.items()
         }
     if isinstance(value, list):

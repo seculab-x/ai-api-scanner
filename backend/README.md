@@ -264,7 +264,18 @@ API 인벤토리와 AI 분석 상세는 같은 Endpoint ID와 로컬 표시 경�
 
 기본 모드에서 현재 화면 주소에 쿼리나 프래그먼트가 있어 기존 탐색 엔진으로 조사할 수 없으면 수동 로그인과 탐색 중 이미 수집된 관찰로 결과를 구성하고 미지원·부분 완료를 표시한다. `POST /api/scans/{id}/start`의 기본 모드는 `basic`이며, 전문가 점검은 기존 `auto`, 수동 수집은 `manual`을 사용한다.
 
-상태 변경은 같은 Origin과 CSRF 헤더가 필요하다. 브라우저 실행 및 모델 공급은 기존 모듈에 위임한다. OpenAI 공급자에는 서버 환경에서 `OPENAI_API_KEY`와 `OPENAI_MODEL`을 설정해야 하며 호출에는 과금이 발생할 수 있다. 최종 판정 관리와 보고서는 TASK-010 범위다.
+상태 변경은 같은 Origin과 CSRF 헤더가 필요하다. 브라우저 실행 및 모델 공급은 기존 모듈에 위임한다. OpenAI 공급자에는 서버 환경에서 `OPENAI_API_KEY`와 `OPENAI_MODEL`을 설정해야 하며 호출에는 과금이 발생할 수 있다.
+
+### 점검 결과와 보고서 (TASK-010)
+
+**점검 이력**에서 완료한 점검을 선택하고 **점검 결과 관리**에서 규칙 기반 후보 및 서버 검증 결과를 조회한다. 취약 또는 양호 판정에는 기대 정책, 검증 근거와 관련 관찰 항목이 필요하다. 위험도는 취약 판정에 부여하며 AI 검토 우선순위와 별도로 표시한다. 개인정보와 인증정보는 근거에 넣지 않는다. **보고서**에서는 HTML 또는 PDF를 미리 보거나 다운로드할 수 있다. Windows PDF는 설치된 맑은 고딕과 Playwright Chromium을 사용한다. 예시 보고서는 Git 제외 경로인 `backend/artifacts/task010/`에 저장한다.
+
+| 메서드 및 경로 | 기능 |
+|---|---|
+| `GET /api/scans/{scan_id}/findings` | 점검별 후보와 최신 판정 조회 |
+| `POST /api/scans/{scan_id}/findings/{endpoint_ref}/{category}` | 최종 판정 등록 또는 수정 |
+| `GET /api/scans/{scan_id}/findings/{endpoint_ref}/{category}/history` | 판정 변경 이력 조회 |
+| `GET /api/scans/{scan_id}/report?format=html\|pdf&download=true` | 보고서 다운로드. `download` 생략 시 미리보기 |
 
 ## AI Agent (TASK-008)
 

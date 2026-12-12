@@ -27,6 +27,29 @@ class EventRow(Base):
     payload: Mapped[dict] = mapped_column(JSON)
 
 
+class ReviewerFindingRow(Base):
+    __tablename__ = "reviewer_findings"
+    scan_id: Mapped[str] = mapped_column(ForeignKey("scans.id"), primary_key=True)
+    endpoint_ref: Mapped[str] = mapped_column(String, primary_key=True)
+    category: Mapped[str] = mapped_column(String, primary_key=True)
+    revision: Mapped[int]
+    created_at: Mapped[str]
+    updated_at: Mapped[str]
+    decision: Mapped[dict] = mapped_column(JSON)
+
+
+class ReviewerFindingEventRow(Base):
+    __tablename__ = "reviewer_finding_events"
+    scan_id: Mapped[str] = mapped_column(ForeignKey("scans.id"), primary_key=True)
+    endpoint_ref: Mapped[str] = mapped_column(String, primary_key=True)
+    category: Mapped[str] = mapped_column(String, primary_key=True)
+    revision: Mapped[int] = mapped_column(primary_key=True)
+    changed_at: Mapped[str]
+    reason: Mapped[str]
+    before: Mapped[dict] = mapped_column(JSON)
+    after: Mapped[dict] = mapped_column(JSON)
+
+
 def utc_now() -> str:
     return datetime.now(UTC).isoformat()
 

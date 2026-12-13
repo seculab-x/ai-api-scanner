@@ -1,6 +1,7 @@
 """Structured authenticated crawl progress and results."""
 
 from enum import StrEnum
+from typing import Literal
 from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
@@ -57,6 +58,7 @@ class ScreenCondition(StrEnum):
     EXPANDED = "expanded"
     HEADING = "heading"
     PANEL = "panel"
+    DIALOG = "dialog"
     CONTENT = "content"
 
 
@@ -114,6 +116,16 @@ class NavigationCandidate(BaseModel):
     conditions: tuple[ScreenCondition, ...] = ()
 
 
+class FormControlSummary(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    form: int = Field(ge=1, le=20)
+    kind: Literal["text", "email", "password", "tel", "url", "number", "date", "search",
+                  "select", "textarea", "checkbox", "radio", "file", "other"]
+    required: bool
+    has_pattern: bool
+
+
 class CandidateReview(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -121,6 +133,7 @@ class CandidateReview(BaseModel):
     review_id: UUID
     candidates: tuple[NavigationCandidate, ...]
     additional_paths_omitted: bool = False
+    form_controls: tuple[FormControlSummary, ...] = ()
 
 
 class UnapprovedDiscovery(BaseModel):

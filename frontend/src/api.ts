@@ -17,6 +17,7 @@ type BodyShape = { availability: string; present: boolean | null; kind?: string;
 export type Inventory = {
   endpoint_ref: string; method: string; observed_paths: string[]; normalized_path: string; status_codes: number[];
   observation_count: number; request_auth_signals: string[]; observations: Observation[];
+  display_path_collision?: boolean; resource_types?: string[];
 };
 export type Proposal = {
   outcome: string; reason: string; uncertain: boolean; evidence_gaps: string[]; risk_summary: string; defensive_direction: string;
@@ -35,7 +36,8 @@ export type Candidate = {
   number: number; path: string | null; current_page: boolean; navigation_type: string; context: string; reasons: string[];
   identification?: string; approval_eligible: boolean; action_eligible: boolean; conditions: string[];
 };
-export type Review = { review_id: string; candidates: Candidate[] };
+export type Review = { review_id: string; candidates: Candidate[];
+  form_controls?: { form: number; kind: string; required: boolean; has_pattern: boolean }[] };
 
 let csrf: Promise<string> | undefined;
 async function request<T>(path: string, options?: RequestInit): Promise<T> {

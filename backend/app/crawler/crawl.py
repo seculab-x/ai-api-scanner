@@ -12,7 +12,7 @@ from uuid import UUID, uuid4
 from playwright.async_api import Error, Page
 
 from app.schemas.crawl import (
-    ActionFailure, CandidateReview, CrawlEndReason, CrawlLimits, CrawlResult, CrawlStatus, NavigationAction,
+    ActionFailure, CandidateReview, CrawlEndReason, CrawlLimits, CrawlResult, CrawlStatus, FormControlSummary, NavigationAction,
     NavigationActionType, NavigationCandidate, PageOutcome, PageVisit, ScreenCondition, UnapprovedCandidate,
     UnapprovedDiscovery,
 )
@@ -21,7 +21,8 @@ from app.schemas.security import Decision
 from .browser import BrowserSession
 from .actions import ElementApproval, perform_element_action
 from .candidates import (
-    DOM_ID, MAX_APPROVED_PATHS, DomLink, ElementLocator, clean_label, crawl_path, identify_element, read_links, read_review,
+    DOM_ID, MAX_APPROVED_PATHS, DomLink, ElementLocator, clean_label, crawl_path, identify_element,
+    read_form_controls, read_links, read_review,
 )
 
 
@@ -70,7 +71,7 @@ class AuthenticatedCrawler:
         self._review_pending: Callable[[CandidateReview], Awaitable[bool]] | None = None
         self._reviewing = False
         self._offered_paths: set[str] = set()
-        self._offered_elements: set[tuple[float, int]] = set()
+        self._offered_elements: set[tuple[str, float, int]] = set()
         self._crawl_urls: frozenset[str] = frozenset()
         self._scheduled = 0
         self._current_url = None
@@ -139,10 +140,18 @@ class AuthenticatedCrawler:
                 identification=locator.strategy if locator else None,
                 conditions=tuple(ScreenCondition) if locator else (),
             ))
+        form_controls = ()
+        if asyncio.get_running_loop().time() < deadline:
+            try:
+                async with asyncio.timeout_at(deadline):
+                    forms = await read_form_controls(page, origin)
+                form_controls = tuple(FormControlSummary.model_validate(control) for control in forms[:60])
+            except (Error, TimeoutError, ValueError):
+                pass
         if self._page_origin(page)[0] != url:
             raise ValueError("candidate discovery requires a stable HTML page")
         self._review = CandidateReview(scan_id=self._session.scan_id, review_id=uuid4(), candidates=tuple(candidates),
-                                       additional_paths_omitted=omitted)
+                                       additional_paths_omitted=omitted, form_controls=form_controls)
         self._review_page = page
         self._review_url = url
         self._review_identity = (document_id, identities)
@@ -191,7 +200,7 @@ class AuthenticatedCrawler:
             expected_url = self._action_destination(url, origin, value)
             if expected_url == url:
                 raise ValueError("expected URL must differ from the source URL")
-        elif condition in {ScreenCondition.HEADING, ScreenCondition.PANEL, ScreenCondition.CONTENT}:
+        elif condition in {ScreenCondition.HEADING, ScreenCondition.PANEL, ScreenCondition.DIALOG, ScreenCondition.CONTENT}:
             if not value or clean_label(value) != value:
                 raise ValueError("use a bounded exact visible name or text")
         elif value:
@@ -396,17 +405,18 @@ class AuthenticatedCrawler:
                 if item.current_page:
                     continue
                 key = (stamp, identities[item.number][7])
+                offered_key = (page.url, *key)
                 if not item.approval_eligible and not item.action_eligible:
                     reason = "unsupported_document_context" if item.context != "document" else "unsupported_read_action"
                     self._unsupported_candidates[key] = reason
                 path_eligible = (item.approval_eligible and origin + item.path not in self._crawl_urls
                                  and item.path not in self._offered_paths)
-                action_eligible = (item.action_eligible and key not in self._offered_elements
+                action_eligible = (item.action_eligible and offered_key not in self._offered_elements
                                    and not item.approval_eligible)
                 if path_eligible:
                     self._offered_paths.add(item.path)
                 if action_eligible:
-                    self._offered_elements.add(key)
+                    self._offered_elements.add(offered_key)
                 if path_eligible or action_eligible:
                     choices.append(item.model_copy(update={"approval_eligible": path_eligible,
                                                            "action_eligible": action_eligible}))
@@ -433,10 +443,17 @@ class AuthenticatedCrawler:
     async def _walk(self, page: Page, seed: str, origin: str, listed: frozenset[str]) -> CrawlEndReason:
         queue = deque([(seed, 0)])
         seen = {seed}
+        reached_by_action = set()
         beyond_depth = set()
         initial_actions = tuple(self._element_actions.items())
-        self._offered_elements.update((approval.document_id, approval.row[7]) for _, approval in initial_actions)
+        self._offered_elements.update((approval.source_url, approval.document_id, approval.row[7])
+                                      for _, approval in initial_actions)
         while queue:
+            url, depth = queue.popleft()
+            if url in reached_by_action:
+                self._duplicates += 1
+                self._scheduled -= 1
+                continue
             budget = self._session.budget.snapshot()
             if page.is_closed() or budget.stopped:
                 return CrawlEndReason.BROWSER_CLOSED
@@ -444,7 +461,6 @@ class AuthenticatedCrawler:
                 return CrawlEndReason.REQUEST_LIMIT
             if len(self._visits) >= self._limits.max_pages:
                 return CrawlEndReason.PAGE_LIMIT
-            url, depth = queue.popleft()
             self._current_url = url
             links = await self._visit(page, url, depth, origin)
             batches = [(depth, links)]
@@ -491,6 +507,7 @@ class AuthenticatedCrawler:
                         current_depth = action_depth
                     if action.outcome is PageOutcome.SUCCEEDED and approval.expected_document is not None:
                         seen.add(approval.expected_document)
+                        reached_by_action.add(approval.expected_document)
                     if action.failure in {ActionFailure.AUTHENTICATION_REQUIRED, ActionFailure.UNEXPECTED_NAVIGATION}:
                         return CrawlEndReason.FAILED
             for source_depth, batch in batches:
@@ -526,6 +543,17 @@ class AuthenticatedCrawler:
     def _state_id(self, url: str, marker: str) -> str:
         return sha256(self._state_salt + f"{url}\x00{marker}".encode()).hexdigest()[:24]
 
+    async def _observe_transition(self) -> None:
+        # A mounted view can schedule its first API request after the load or
+        # screen condition. Keep this window inside the existing visit timeout.
+        window = min(0.5, self._limits.page_timeout / 2)
+        try:
+            async with asyncio.timeout(window):
+                await asyncio.sleep(window / 2)
+                await self._session.collector.wait_idle()
+        except TimeoutError:
+            pass
+
     async def _visit_action(self, page: Page, number: int, approval: ElementApproval,
                             depth: int) -> tuple[DomLink | None, ...]:
         started = datetime.now(UTC)
@@ -555,15 +583,17 @@ class AuthenticatedCrawler:
                     failure = await perform_element_action(self._session, page, approval)
                 if failure is None:
                     condition_matched = True
-                    self._screen_states.update((source, expected))
-                    links = await read_links(page, approval.origin) or ()
-                    await self._inspect_actions(page, approval.origin)
-                    outcome = PageOutcome.SUCCEEDED
-                    try:
-                        async with asyncio.timeout(0.3):
-                            await self._session.collector.wait_idle()
-                    except TimeoutError:
-                        pass
+                    await self._observe_transition()
+                    if page.url != approval.expected_url:
+                        failure = ActionFailure.UNEXPECTED_NAVIGATION
+                    else:
+                        links = await read_links(page, approval.origin)
+                        if links is None or page.url != approval.expected_url:
+                            failure, links = ActionFailure.UNEXPECTED_NAVIGATION, ()
+                        else:
+                            await self._inspect_actions(page, approval.origin)
+                            self._screen_states.update((source, expected))
+                            outcome = PageOutcome.SUCCEEDED
         except TimeoutError:
             outcome, failure = PageOutcome.TIMED_OUT, ActionFailure.EXPECTATION_TIMEOUT
         except asyncio.CancelledError:
@@ -633,6 +663,7 @@ class AuthenticatedCrawler:
                                    else ActionFailure.HTTP_FAILURE)
                         return ()
                 await page.wait_for_load_state("load", timeout=0)
+                await self._observe_transition()
                 if page.url != url:
                     return ()
                 links = await read_links(page, origin)

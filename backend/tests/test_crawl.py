@@ -78,6 +78,36 @@ def crawl_site():
                     </script><iframe src="/unapproved-frame"></iframe>""")
             elif self.path == "/api/profile":
                 self.send('{"id":"private-profile"}', content_type="application/json")
+            elif self.path == "/deferred":
+                self.send("""<main><button type="button" role="tab" aria-selected="false"
+                    onclick="this.setAttribute('aria-selected','true');
+                      setTimeout(() => {
+                        fetch('/api/profile');
+                        document.querySelector('main').insertAdjacentHTML(
+                          'beforeend', '<a href=/deferred-next>Next</a>');
+                      }, 100)">Details</button></main>""")
+            elif self.path == "/deferred-next":
+                self.send("<main>Next</main>")
+            elif self.path == "/catalog":
+                self.send('<main><a href="/catalog/item">View item</a></main>')
+            elif self.path == "/catalog/item":
+                self.send("""<main><a href="/catalog">Back to list</a><button type="button"
+                    onclick="document.querySelector('dialog').showModal();
+                        setTimeout(() => fetch('/api/profile'), 90)">Show item</button>
+                    <dialog aria-label="Item details">Details</dialog>
+                    <form action="/write" method="post"><input type="email" required pattern=".+"
+                        name="fixture-private-field" value="fixture-private-value">
+                        <select><option>fixture-private-option</option></select>
+                        <input type="checkbox" required><input type="hidden" value="fixture-private-hidden">
+                        <button type="submit">Send</button></form></main>""")
+            elif self.path == "/duplicate-start":
+                self.send('<a href="/duplicate-middle">Middle</a><a href="/duplicate-end">End</a>')
+            elif self.path == "/duplicate-middle":
+                self.send("""<button type="button"
+                    onclick="history.pushState({}, '', '/duplicate-end'); fetch('/api/profile')">
+                    Open results</button>""")
+            elif self.path == "/duplicate-end":
+                self.send("<main>Results</main>")
             elif self.path == "/slow-root":
                 self.send('<main id="destination"><a href="/slow">Slow</a></main>')
             elif self.path == "/slow":
@@ -160,6 +190,88 @@ def test_crawl_keeps_manual_login_and_collects_spa_api(crawl_site, caplog):
     assert ("GET", "/api/profile") in {(item.method, item.normalized_path) for item in discover(result.traffic).endpoints}
     assert "private-" not in result.model_dump_json()
     assert "private-" not in caplog.text
+
+
+def test_approved_spa_transition_observes_delayed_api_and_links(crawl_site):
+    origin, requests, _, _ = crawl_site
+
+    async def run():
+        async with browser(origin) as session:
+            page = await session.open(origin + "/deferred")
+            crawler = AuthenticatedCrawler(session, ("/deferred", "/deferred-next"), CrawlLimits())
+            review = await crawler.discover_candidates(page)
+            tab = next(item for item in review.candidates if item.action_eligible)
+            crawler.approve_condition_action(page, review.review_id, tab.number, ScreenCondition.SELECTED)
+            await crawler.start_reviewed(page)
+            return await crawler.wait_result()
+
+    result = asyncio.run(run())
+    assert result.status.end_reason == "completed"
+    assert requests.count(("GET", "/deferred-next")) == 1
+    endpoints = discover(result.traffic).endpoints
+    recorded = next(item for item in endpoints if item.normalized_path == "/api/profile")
+    assert set(recorded.traffic_ids) <= set(result.status.actions[1].traffic_ids)
+
+
+def test_spa_destination_is_not_reloaded_when_it_is_already_queued(crawl_site):
+    origin, requests, _, _ = crawl_site
+
+    async def run():
+        paths = ("/duplicate-start", "/duplicate-middle", "/duplicate-end")
+        async with browser(origin) as session:
+            page = await session.open(origin + paths[0])
+            crawler = AuthenticatedCrawler(session, paths, CrawlLimits())
+
+            async def review_pending(review):
+                if page.url != origin + paths[1]:
+                    return False
+                action = next(candidate for candidate in review.candidates if candidate.action_eligible)
+                crawler.approve_condition_action(page, review.review_id, action.number, ScreenCondition.URL, paths[2])
+                return True
+
+            await crawler.start_reviewed(page, review_pending=review_pending)
+            return await crawler.wait_result(), crawler.progress()
+
+    result, progress = asyncio.run(run())
+    assert result.status.end_reason == "completed"
+    assert [action.action_type for action in result.status.actions] == ["url", "url", "element"]
+    assert result.status.duplicate_links == 1
+    assert progress.scheduled == progress.completed == 3
+    assert requests.count(("GET", "/api/profile")) == 1
+    assert ("GET", "/duplicate-end") not in requests
+
+
+def test_approved_detail_dialog_and_return_link_preserve_form_boundary(crawl_site):
+    origin, requests, _, _ = crawl_site
+    metadata = []
+
+    async def run():
+        async with browser(origin) as session:
+            page = await session.open(origin + "/catalog")
+            crawler = AuthenticatedCrawler(session, ("/catalog", "/catalog/item"), CrawlLimits())
+
+            async def review_pending(review):
+                if page.url != origin + "/catalog/item":
+                    return False
+                metadata.extend(review.form_controls)
+                action = next(c for c in review.candidates if c.label == "Show item")
+                crawler.approve_condition_action(page, review.review_id, action.number,
+                                                 ScreenCondition.DIALOG, "Item details")
+                return True
+
+            await crawler.start_reviewed(page, review_pending=review_pending)
+            return await crawler.wait_result()
+
+    result = asyncio.run(run())
+    assert result.status.end_reason == "completed"
+    assert result.status.duplicate_links >= 1
+    assert requests.count(("GET", "/catalog")) == 1
+    assert requests.count(("GET", "/api/profile")) == 1
+    assert ("POST", "/write") not in requests
+    assert [(c.kind, c.required, c.has_pattern) for c in metadata] == [
+        ("email", True, True), ("select", False, False), ("checkbox", True, False),
+    ]
+    assert "fixture-private" not in repr(metadata)
 
 
 def test_candidate_review_filters_and_requires_explicit_approval(crawl_site):

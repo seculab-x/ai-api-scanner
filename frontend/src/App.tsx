@@ -182,6 +182,8 @@ function InventoryView({ rows, labels, onLabel }: {
     </table></div> : <Empty title={rows.length ? '필터와 일치하는 API가 없습니다' : '아직 API가 발견되지 않았습니다'} />}</section>
     {detail && <section className="panel"><div className="panel-title"><div><h2>{detail.endpoint_ref} 관찰 상세</h2>
       <p>{detail.method} {detail.normalized_path}</p>
+      {detail.display_path_collision && <p>같은 표시 경로의 다른 API가 있습니다. Endpoint ID로 구분하세요.</p>}
+      {!!detail.resource_types?.length && <p>요청 유형 {detail.resource_types.join(' · ')}</p>}
       {detail.observed_paths.some(path => path !== detail.normalized_path) && <p>{detail.observed_paths.join(' · ')}</p>}</div>
       <label className="endpoint-label">운영자 라벨<select value={labels[detail.endpoint_ref] ?? ''}
         onChange={event => onLabel(detail.endpoint_ref, event.target.value)}>
@@ -311,12 +313,16 @@ function NewScan({ scan, select }: { scan?: Scan; select: (id: string) => void }
         <tbody>{review.candidates.map(c => <tr key={c.number}><td><input type="checkbox" aria-label={c.number + '번 경로 승인'} disabled={!c.approval_eligible}
           checked={paths.includes(c.number)} onChange={e => setPaths(e.target.checked ? [...paths, c.number] : paths.filter(n => n !== c.number))} /></td>
           <td>{c.number} · {c.current_page ? '현재 페이지 ' : ''}{c.path ?? '경로 없음'}</td><td>{c.navigation_type} · {c.context}<small>{c.reasons.join(', ')}</small></td></tr>)}</tbody></table></div>
+        {!!review.form_controls?.length && <details><summary>폼 필드 구조 · 읽기 전용</summary>
+          <ul>{review.form_controls.map((field, index) => <li key={index}>
+            폼 {field.form} · {field.kind} · {field.required ? '필수' : '선택'}{field.has_pattern && ' · 형식 제약'}
+          </li>)}</ul></details>}
         <button disabled={busy || !paths.length} onClick={() => send('/approve-paths', { review_id: review.review_id, numbers: paths })}>선택한 조회 경로 승인</button>
         <div className="action-fields"><label>SPA 동작<select value={action.number} onChange={e => setAction({ number: Number(e.target.value), condition: 'selected', value: '' })}>
           <option value={0}>후보 번호 선택</option>{review.candidates.filter(c => c.action_eligible).map(c => <option key={c.number} value={c.number}>{c.number} · {c.navigation_type} · {c.identification}</option>)}</select></label>
         <label>기대 화면 조건<select value={action.condition} onChange={e => setAction({ ...action, condition: e.target.value, value: '' })}>
-          {['selected', 'current', 'expanded', 'heading', 'panel', 'content', 'url'].map(value => <option key={value}>{value}</option>)}</select></label>
-        <label>기대 조건 값<input value={action.value} placeholder="제목, 패널, 콘텐츠 또는 승인 경로" disabled={['selected','current','expanded'].includes(action.condition)}
+          {['selected', 'current', 'expanded', 'heading', 'panel', 'dialog', 'content', 'url'].map(value => <option key={value}>{value}</option>)}</select></label>
+        <label>기대 조건 값<input value={action.value} placeholder="제목, 패널, 대화상자 이름, 콘텐츠 또는 승인 경로" disabled={['selected','current','expanded'].includes(action.condition)}
           onChange={e => setAction({ ...action, value: e.target.value })} /></label></div>
         <button disabled={busy || !action.number} onClick={() => send('/approve-action', { review_id: review.review_id, ...action })}>확인한 조회 동작 승인</button>
       </div></section>}

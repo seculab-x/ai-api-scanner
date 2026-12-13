@@ -166,6 +166,31 @@ def clean_label(label: str) -> str:
                             if char.isspace() or not category(char).startswith("C")).split())
 
 
+async def read_form_controls(page: Page, origin: str) -> list[dict]:
+    return await page.evaluate("""origin => {
+        if (location.origin !== origin) return [];
+        const controls = [];
+        const types = ['text','email','password','tel','url','number','date','search',
+                       'checkbox','radio','file'];
+        const deadline = performance.now() + 100;
+        for (let i = 0; i < Math.min(document.forms.length, 20); i++) {
+            const elements = document.forms[i].elements;
+            for (let j = 0; j < Math.min(elements.length, 60); j++) {
+                if (controls.length >= 60 || performance.now() >= deadline) return controls;
+                const node = elements[j];
+                if (!['input','textarea','select'].includes(node.localName)
+                        || ['hidden','button','submit','reset','image'].includes(node.type)
+                        || !node.getClientRects().length || node.matches(':disabled')) continue;
+                controls.push({form: i + 1, kind: node.localName === 'input'
+                    ? (types.includes(node.type) ? node.type : 'other') : node.localName,
+                    required: node.required || node.getAttribute('aria-required') === 'true',
+                    has_pattern: node.localName === 'input' && node.hasAttribute('pattern')});
+            }
+        }
+        return controls;
+    }""", origin)
+
+
 async def read_review(page: Page, origin: str):
     result = await page.evaluate(
         REVIEW_ELEMENTS, {"origin": origin, "limit": MAX_LINKS_PER_PAGE, "labelLimit": MAX_CANDIDATE_LABEL},

@@ -1,31 +1,42 @@
 # AI API Scanner
 
-AI-powered Web & API Security Scanner
+AI API Scanner helps security reviewers collect API observations in explicitly authorized local labs. It turns sanitized browser traffic into an API inventory, proposes authentication and authorization review candidates, and records evidence-backed reviewer decisions.
 
-## Purpose
+## Features
 
-AI API Scanner supports security reviewers working in explicitly authorized local labs. It collects browser traffic, discovers APIs, and proposes authentication and authorization review candidates. The reviewer performs verification and confirms findings.
+- **Browser collection and navigation.** Sign in manually, then collect traffic or run an approved read-only crawl in the same Playwright context. Basic mode skips new actions that need approval. Expert mode supports explicit approval of links and uniquely identifiable SPA actions, including expected tabs, panels, and dialogs. The crawler checks for delayed rendering and requests before inspecting the next screen, and skips duplicate page visits.
+- **API Discovery.** Group observations by origin, method, and normalized path. The local inventory displays Fetch/XHR types, authentication header presence, and available body structure. Endpoint IDs distinguish separate routes with the same masked display path.
+- **Independent security analysis.** Compare rule-based candidates, AI proposals, and server validation outcomes for Missing Authentication, BOLA/IDOR, and BFLA. The default Mock provider supports offline use. OpenAI uses separately sanitized inputs and a read-only ToolGateway.
+- **Review and reporting.** Follow scan progress over SSE, revisit sanitized results in SQLite, record reviewer decisions and revisions, and export HTML or PDF. Severity totals count only findings confirmed by the reviewer.
 
-## Development status
+## Stack
 
-The backend CLI and loopback web dashboard support scoped manual and authenticated browser crawling, sanitized traffic collection, API discovery, evidence-based validation, and an OpenAI-compatible AI Agent. In the dashboard, the operator opens the browser, signs in, and starts a scan. The basic workflow completes collection, API discovery, independent analysis, and result storage automatically. The dashboard streams actual scan events over SSE and stores sanitized scan history in SQLite.
+Python 3.12, FastAPI, Pydantic, Playwright Chromium, SQLite and SQLAlchemy, React, TypeScript, Vite, Tailwind CSS, Jinja2, and the OpenAI Responses API.
 
-Independent analysis compares a Python rule-based baseline, model proposals, and server-validated review candidates for Missing Authentication, BOLA/IDOR, and BFLA. Local API displays preserve reviewed functional path terms and support operator labels stored in the browser. External AI input uses a separate, stricter projection. The dashboard stores operator decisions and revision history separately from AI analysis. Reports count only operator-confirmed findings in severity totals and are available as HTML and PDF.
+## Install and run on Windows
 
-See the [Windows dashboard setup](backend/README.md#웹-대시보드-task-009).
+Use PowerShell with Conda and Node.js 22 LTS or newer. From the repository root:
 
-## Development environment
+```powershell
+conda create -n ai-api-scanner python=3.12 -y
+conda activate ai-api-scanner
+Set-Location frontend
+npm.cmd ci
+npm.cmd run build
+Set-Location ../backend
+python -m pip install -r requirements.txt
+python -m playwright install chromium
+python -X utf8 -m app.web
+```
 
-Windows, Visual Studio Code, Conda, and Python 3.12.
+Open the dashboard at `http://127.0.0.1:8000`. Start an authorized local lab such as [VulnBank](labs/vulnbank/README.md) separately. In **새 점검**, enter its loopback URL, confirm the scope, and open the browser. Sign in, open the screen you want to observe, and start the scan. Use the default Mock provider for offline analysis. For OpenAI, set `OPENAI_API_KEY` and `OPENAI_MODEL` in the server environment before launch and select OpenAI in the dashboard. [Backend CLI and dashboard guide](backend/README.md)
 
-## Manual browser collection
+## Limits and next steps
 
-The operator-started collector allows POST requests to the approved loopback origin without per-request approval. Page scripts can also send POST requests, so start collection only against a local lab where state changes are authorized. After signing in, operators can start an authenticated crawl of explicitly approved read-only pages in the same browser context. See the [backend guide](backend/README.md#로그인-후-자동-탐색-task-005-fix-002) and [security design](docs/SECURITY.md).
+- The dashboard is a single-operator loopback service with one active scan per process. Automatic navigation keeps existing origin, approval, method, and budget controls. Inspectable forms expose field types and constraints only. Query-dependent actions, automatic form submission, and new-window exploration require manual collection or are unsupported.
+- Manual collection may allow POST requests from browser scripts to the approved origin. Use it only in a lab where that activity is authorized.
+- Response body extraction requires uncompressed JSON with a valid declared length within the cap. Chunked and unknown-length responses can still contribute header and status observations. Longer asynchronous work may exceed the bounded observation window.
+- Review notes are sanitized before storage. Keep credentials and personal information out of notes. Older SQLite files and exported reports may retain data saved before sanitization.
+- Further work includes evaluating more explicitly approved workflows, improving capture diagnostics, expanding benchmark evidence, and enforcing USD cost limits. Model call and token limits are implemented.
 
-## Current limits
-
-- Basic mode observes the current page and runs valid preapproved navigation only. It records and skips newly discovered actions that need approval. Expert mode can pause for approval on the current screen and resume within the same scan and its existing limits. SPA actions require a uniquely identifiable element and an expected screen state. Shadow DOM and iframe elements are observation-only.
-- The dashboard is a single-operator loopback service with one active scan per process. It has no multi-user sign-in or access management. The dashboard displays review candidates. The operator verifies and confirms vulnerabilities.
-- Response body extraction requires uncompressed JSON with a valid declared length within the collection cap. Unknown-length and chunked bodies are skipped. The collection cap applies to extraction and storage. Playwright's transport buffers have a separate memory boundary.
-- The Agent proposes review candidates and evidence gaps. Token and call budgets are enforced. USD spending caps and a separate stop for unavailable pricing or usage remain planned controls.
-- Reviewer notes and evidence are sanitized before storage. Keep real credentials and personal information out of reviewer input because unlabeled data and unknown formats may escape detection. Older database files and previously exported reports may still contain values saved before sanitization. See the [security design](docs/SECURITY.md).
+[Architecture](docs/ARCHITECTURE.md) · [Security](docs/SECURITY.md) · [Evaluation](docs/EVALUATION.md) · [Roadmap](docs/ROADMAP.md)

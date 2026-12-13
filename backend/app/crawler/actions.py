@@ -47,8 +47,8 @@ async def matches_condition(page: Page, approval: ElementApproval) -> bool:
         return value in {"true", "page", "step", "location", "date", "time"} if condition is ScreenCondition.CURRENT else value == "true"
     if condition is ScreenCondition.CONTENT:
         target = page.get_by_role("main").get_by_text(approval.expected_text, exact=True)
-    elif condition in {ScreenCondition.HEADING, ScreenCondition.PANEL}:
-        role = "heading" if condition is ScreenCondition.HEADING else "tabpanel"
+    elif condition in {ScreenCondition.HEADING, ScreenCondition.PANEL, ScreenCondition.DIALOG}:
+        role = "tabpanel" if condition is ScreenCondition.PANEL else condition.value
         target = page.get_by_role(role, name=approval.expected_text, exact=True)
     else:
         target = marker(page, approval.expected_id)

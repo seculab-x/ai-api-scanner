@@ -230,7 +230,8 @@ def create_app(path: Path = BACKEND / "data/dashboard.sqlite3", *, browser_facto
         run = run_for(scan_id, "ready", "collecting", "awaiting_approval")
         if run.review is None:
             raise HTTPException(409, "review_required")
-        return {"review_id": run.review.review_id, "candidates": [visible_candidate(c) for c in run.review.candidates]}
+        return {"review_id": run.review.review_id, "candidates": [visible_candidate(c) for c in run.review.candidates],
+                "form_controls": run.review.form_controls}
 
     @app.post("/api/scans/{scan_id}/candidates")
     async def discover_candidates(scan_id: UUID):

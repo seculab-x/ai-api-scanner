@@ -1,5 +1,7 @@
 """Local dashboard projections. Never serialize raw browser result records."""
 
+from collections import Counter
+
 from app.agent.context import PATH_TERMS, _observation_detail
 from app.discovery.engine import normalize_path
 from app.schemas.traffic import TrafficRecord
@@ -58,7 +60,9 @@ def inventory_view(inventory, traffic: tuple[TrafficRecord, ...]) -> list[dict]:
     index = {item.traffic_id: item for item in traffic}
     rows = []
     ordered = sorted(inventory.endpoints, key=lambda row: (row.origin, row.method, row.normalized_path))
-    for number, row in enumerate(ordered, 1):
+    display_paths = [local_inventory_path(row.normalized_path) for row in ordered]
+    display_counts = Counter((row.method, path) for row, path in zip(ordered, display_paths, strict=True))
+    for number, (row, path) in enumerate(zip(ordered, display_paths, strict=True), 1):
         observations = [
             _observation_detail(position, index[traffic_id], row.normalized_path)
             for position, traffic_id in enumerate(row.traffic_ids, 1)
@@ -66,7 +70,8 @@ def inventory_view(inventory, traffic: tuple[TrafficRecord, ...]) -> list[dict]:
         rows.append({
             "endpoint_ref": f"ep{number}", "method": row.method,
             "observed_paths": sorted({local_inventory_path(normalize_path(path)) for path in row.observed_paths}),
-            "normalized_path": local_inventory_path(row.normalized_path),
+            "normalized_path": path, "display_path_collision": display_counts[row.method, path] > 1,
+            "resource_types": row.resource_types,
             "status_codes": row.status_codes, "observation_count": row.observation_count,
             "request_auth_signals": sorted({signal for detail in observations for signal in detail.request_auth}),
             "observations": [
